@@ -493,12 +493,16 @@
 
   function onQueueChanged() {
     playReceiverClick();
+    if (callerQueue.length > 0 && !callerQueue.some((c) => c.id === activeCallerId)) {
+      activeCallerId = callerQueue[0].id;
+    }
     renderQueue();
     const pending = callerQueue.filter((c) => c.status === "queued" || c.status === "error").length;
     const total = callerQueue.length;
     $("btn-destroy").disabled = isProcessing || total === 0;
     $("btn-preview").disabled = isProcessing || total === 0;
     if (total === 0) {
+      activeCallerId = null;
       $("destroy-btn-sub").textContent = "Drop a file to patch through";
       $("waveform-section").classList.add("hidden");
       waveformDurationSec = 0;
@@ -511,7 +515,8 @@
         `"Press DESTROY AUDIO to route ${total === 1 ? callerQueue[0].name : `${total} files`} through the PBX."`,
         "standby"
       );
-      loadWaveformForCaller(callerQueue[0]);
+      const selected = callerQueue.find((c) => c.id === activeCallerId) || callerQueue[0];
+      loadWaveformForCaller(selected);
     } else {
       $("destroy-btn-sub").textContent = "Re-destroy queue with current settings";
     }
@@ -566,12 +571,23 @@
         removeCallerFromQueue(item.id);
       });
       li.addEventListener("click", () => {
-        if (item.status === "done") {
-          loadMonitorForCaller(item);
-        }
+        selectCaller(item);
       });
       list.appendChild(li);
     });
+  }
+
+  function selectCaller(item) {
+    if (!item) return;
+    activeCallerId = item.id;
+    playReceiverClick();
+    renderQueue();
+    loadWaveformForCaller(item);
+    if (item.status === "done" && item.result) {
+      loadMonitorForCaller(item);
+    } else if (item.previewResult) {
+      loadMonitorForCaller(item.previewResult);
+    }
   }
 
   function removeCallerFromQueue(id) {
@@ -615,6 +631,7 @@
         destroyedUrl: res.destroyedUrl,
         isPreview: true,
       };
+      item.previewResult = previewItem;
       loadMonitorForCaller(previewItem);
       playHoldChime();
       setLcd(
@@ -840,6 +857,8 @@
       $("wf-end").max = String(waveformDurationSec.toFixed(1));
       $("wf-start").value = "0";
       $("wf-end").value = String(waveformDurationSec.toFixed(1));
+      const shortName = item.name.length > 26 ? `${item.name.slice(0, 25)}…` : item.name;
+      $("waveform-title").textContent = `WAVEFORM // ${shortName}`;
       updateWaveformSelectionUi();
       drawWaveformCanvas(audioBuf);
       $("waveform-section").classList.remove("hidden");
