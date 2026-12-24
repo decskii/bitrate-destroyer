@@ -14,6 +14,12 @@ use tempfile::TempDir;
 use thiserror::Error;
 
 pub const DEFAULT_STAGE_TIMEOUT_SEC: u64 = 600;
+const MAX_STDERR_BYTES: usize = 64 * 1024;
+pub const MAX_LOOP_SECONDS: f64 = 3600.0;
+pub const MAX_LOOPS: u32 = 1000;
+pub const MAX_TOTAL_LOOP_DURATION_SEC: f64 = 7200.0;
+pub const MAX_CHIME_EVERY_SEC: f64 = 3600.0;
+pub const MAX_TRIM_START_SEC: f64 = 86400.0;
 
 pub const VALID_MP3_BITRATES: &[&str] = &["8k", "16k", "24k", "32k", "40k", "48k", "56k", "64k"];
 pub const VALID_OUTPUT_FORMATS: &[&str] = &["mp3", "amr", "wav"];
@@ -434,6 +440,60 @@ pub struct DestroyOptions {
 }
 
 impl DestroyOptions {
+    pub fn validate(&self) -> Result<()> {
+        if let Some(ts) = self.trim_start_sec {
+            if !ts.is_finite() || !(0.0..=MAX_TRIM_START_SEC).contains(&ts) {
+                return Err(DestroyerError::Message(format!(
+                    "Invalid trim_start_sec: must be finite and between 0 and {MAX_TRIM_START_SEC:.0}s."
+                )));
+            }
+        }
+        if let Some(ls) = self.loop_seconds {
+            if !ls.is_finite() || ls <= 0.0 || ls > MAX_LOOP_SECONDS {
+                return Err(DestroyerError::Message(format!(
+                    "Invalid loop_seconds: must be finite and between 0 and {MAX_LOOP_SECONDS:.0}s."
+                )));
+            }
+        }
+        if let Some(loops) = self.loops {
+            if !(1..=MAX_LOOPS).contains(&loops) {
+                return Err(DestroyerError::Message(format!(
+                    "Invalid loops: must be between 1 and {MAX_LOOPS}."
+                )));
+            }
+        }
+        if let Some(ls) = self.loop_seconds {
+            let total = ls * f64::from(self.loops.unwrap_or(1).max(1));
+            if total > MAX_TOTAL_LOOP_DURATION_SEC {
+                return Err(DestroyerError::Message(format!(
+                    "Total looped duration ({total:.1}s) exceeds maximum of {MAX_TOTAL_LOOP_DURATION_SEC:.0}s."
+                )));
+            }
+        }
+        if let Some(chime) = self.chime_every {
+            if !chime.is_finite() || chime <= 0.0 || chime > MAX_CHIME_EVERY_SEC {
+                return Err(DestroyerError::Message(format!(
+                    "Invalid chime_every: must be finite and between 0 and {MAX_CHIME_EVERY_SEC:.0}s."
+                )));
+            }
+        }
+        if let Some(intr) = self.interruption_every {
+            if !intr.is_finite() || intr <= 0.0 || intr > MAX_CHIME_EVERY_SEC {
+                return Err(DestroyerError::Message(format!(
+                    "Invalid interruption_every: must be finite and between 0 and {MAX_CHIME_EVERY_SEC:.0}s."
+                )));
+            }
+        }
+        if let Some(od) = self.overdrive_db {
+            if !od.is_finite() {
+                return Err(DestroyerError::Message(
+                    "Invalid overdrive_db: must be a finite number.".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub fn resolve_preset(&self) -> Result<DegradationPreset> {
         let mut p = get_preset(if self.preset.is_empty() {
             "hold-queue"
@@ -1033,6 +1093,7 @@ pub fn plan_pipeline_stages(
     input_has_video: bool,
     options: &DestroyOptions,
 ) -> Result<(Vec<PlannedStage>, Vec<String>, bool)> {
+    options.validate()?;
     let mut warnings = Vec::new();
     let mut stages: Vec<PlannedStage> = Vec::new();
     let ffmpeg = ffmpeg_bin.to_string_lossy().into_owned();
@@ -1614,6 +1675,14 @@ where
             .stderr(Stdio::piped());
 
         let mut child = cmd.spawn()?;
+        let stderr_handle = child.stderr.take().map(|stderr| {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = stderr.take(MAX_STDERR_BYTES as u64).read_to_end(&mut buf);
+                String::from_utf8_lossy(&buf).into_owned()
+            })
+        });
+
         let started = Instant::now();
         let status = loop {
             if let Some(st) = child.try_wait()? {
@@ -1622,6 +1691,9 @@ where
             if started.elapsed() >= timeout {
                 let _ = child.kill();
                 let _ = child.wait();
+                if let Some(h) = stderr_handle {
+                    let _ = h.join();
+                }
                 return Err(DestroyerError::Message(format!(
                     "FFmpeg timed out after {}s at stage {}/{} ({}).",
                     timeout.as_secs(),
@@ -1633,11 +1705,11 @@ where
             std::thread::sleep(Duration::from_millis(40));
         };
 
+        let err_buf = stderr_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+
         if !status.success() {
-            let mut err_buf = String::new();
-            if let Some(mut stderr) = child.stderr.take() {
-                let _ = stderr.read_to_string(&mut err_buf);
-            }
             return Err(DestroyerError::Message(format!(
                 "FFmpeg failed at stage {}/{} ({}): {}",
                 idx + 1,
@@ -1753,5 +1825,46 @@ mod tests {
             out_vid.file_name().unwrap().to_str().unwrap(),
             "meme_dvla-dwp_holdline.mp4"
         );
+    }
+
+    #[test]
+    fn test_validate_rejects_unbounded_loop_and_non_finite_options() {
+        let huge_loops = DestroyOptions {
+            preset: "dvla-dwp".into(),
+            loops: Some(5000),
+            ..Default::default()
+        };
+        assert!(huge_loops.validate().is_err());
+
+        let huge_loop_sec = DestroyOptions {
+            preset: "dvla-dwp".into(),
+            loop_seconds: Some(99_999.0),
+            ..Default::default()
+        };
+        assert!(huge_loop_sec.validate().is_err());
+
+        let huge_total = DestroyOptions {
+            preset: "dvla-dwp".into(),
+            loop_seconds: Some(600.0),
+            loops: Some(20),
+            ..Default::default()
+        };
+        assert!(huge_total.validate().is_err());
+
+        let nan_chime = DestroyOptions {
+            preset: "dvla-dwp".into(),
+            chime_every: Some(f64::NAN),
+            ..Default::default()
+        };
+        assert!(nan_chime.validate().is_err());
+
+        let ok_opts = DestroyOptions {
+            preset: "dvla-dwp".into(),
+            loop_seconds: Some(30.0),
+            loops: Some(4),
+            chime_every: Some(15.0),
+            ..Default::default()
+        };
+        assert!(ok_opts.validate().is_ok());
     }
 }

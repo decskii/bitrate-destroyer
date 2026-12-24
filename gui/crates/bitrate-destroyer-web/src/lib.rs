@@ -24,11 +24,15 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use tempfile::TempDir;
+use tokio::io::AsyncWriteExt;
 
 const INDEX_HTML: &str = include_str!("../../../ui/index.html");
 const STYLE_CSS: &str = include_str!("../../../ui/style.css");
 const APP_JS: &str = include_str!("../../../ui/app.js");
 const MAX_SESSION_JOBS: usize = 25;
+const MAX_UPLOAD_BYTES: usize = 100 * 1024 * 1024; // 100 MB per media upload
+const MAX_INTERRUPTION_BYTES: usize = 15 * 1024 * 1024; // 15 MB per interruption clip
+const MAX_BODY_LIMIT: usize = MAX_UPLOAD_BYTES + MAX_INTERRUPTION_BYTES + 2 * 1024 * 1024;
 
 const WEB_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; media-src 'self' blob:; img-src 'self' data: blob:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 
@@ -298,40 +302,97 @@ fn evict_old_jobs(state: &AppState) {
     }
 }
 
+async fn stream_field_to_file(
+    field: &mut axum::extract::multipart::Field<'_>,
+    dest: &Path,
+    max_bytes: usize,
+) -> Result<usize, (StatusCode, String)> {
+    let mut file = tokio::fs::File::create(dest)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let mut written: usize = 0;
+    while let Some(chunk) = field
+        .chunk()
+        .await
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("Upload error: {e}")))?
+    {
+        written = written.saturating_add(chunk.len());
+        if written > max_bytes {
+            return Err((
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!(
+                    "Uploaded file exceeds maximum allowed size of {} MB.",
+                    max_bytes / (1024 * 1024)
+                ),
+            ));
+        }
+        file.write_all(&chunk)
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    }
+    file.flush()
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(written)
+}
+
 async fn handle_process(
     state: Arc<AppState>,
     mut multipart: Multipart,
     is_preview: bool,
 ) -> Response {
-    let mut file_bytes: Option<Vec<u8>> = None;
-    let mut file_name = String::from("caller_audio.wav");
-    let mut intr_bytes: Option<Vec<u8>> = None;
-    let mut intr_name = String::from("interruption.wav");
+    let job_num = state.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+    let job_id = format!("job_{job_num}");
+    let job_dir = state.session_dir.path().join(&job_id);
+    if let Err(e) = std::fs::create_dir_all(&job_dir) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response();
+    }
+
+    let mut input_path: Option<PathBuf> = None;
+    let mut uploaded_intr_path: Option<PathBuf> = None;
     let mut options = DestroyOptions::default();
 
-    while let Ok(Some(field)) = multipart.next_field().await {
+    while let Ok(Some(mut field)) = multipart.next_field().await {
         let name = field.name().unwrap_or("").to_string();
         if name == "file" {
-            if let Some(fname) = field.file_name() {
-                file_name = sanitize_filename(fname);
-            }
-            match field.bytes().await {
-                Ok(b) => file_bytes = Some(b.to_vec()),
-                Err(e) => {
+            let fname = field
+                .file_name()
+                .map(sanitize_filename)
+                .unwrap_or_else(|| "caller_audio.wav".to_string());
+            let dest = job_dir.join(&fname);
+            match stream_field_to_file(&mut field, &dest, MAX_UPLOAD_BYTES).await {
+                Ok(n) if n > 0 => input_path = Some(dest),
+                Ok(_) => {
+                    let _ = std::fs::remove_dir_all(&job_dir);
                     return (
                         StatusCode::BAD_REQUEST,
-                        Json(serde_json::json!({ "error": format!("Upload error: {e}") })),
+                        Json(serde_json::json!({ "error": "Uploaded file is empty." })),
                     )
                         .into_response();
                 }
+                Err((code, msg)) => {
+                    let _ = std::fs::remove_dir_all(&job_dir);
+                    return (code, Json(serde_json::json!({ "error": msg }))).into_response();
+                }
             }
         } else if name == "interruption" {
-            if let Some(fname) = field.file_name() {
-                intr_name = sanitize_filename(fname);
-            }
-            if let Ok(b) = field.bytes().await {
-                if !b.is_empty() {
-                    intr_bytes = Some(b.to_vec());
+            let fname = field
+                .file_name()
+                .map(sanitize_filename)
+                .unwrap_or_else(|| "interruption.wav".to_string());
+            let dest = job_dir.join(format!("intr_{fname}"));
+            match stream_field_to_file(&mut field, &dest, MAX_INTERRUPTION_BYTES).await {
+                Ok(n) if n > 0 => uploaded_intr_path = Some(dest),
+                Ok(_) => {
+                    let _ = std::fs::remove_file(&dest);
+                }
+                Err((code, msg)) => {
+                    let _ = std::fs::remove_dir_all(&job_dir);
+                    return (code, Json(serde_json::json!({ "error": msg }))).into_response();
                 }
             }
         } else if name == "options" {
@@ -339,14 +400,18 @@ async fn handle_process(
                 Ok(text) => match serde_json::from_str::<DestroyOptions>(&text) {
                     Ok(parsed) => options = parsed,
                     Err(e) => {
+                        let _ = std::fs::remove_dir_all(&job_dir);
                         return (
                             StatusCode::BAD_REQUEST,
-                            Json(serde_json::json!({ "error": format!("Invalid options JSON: {e}") })),
+                            Json(
+                                serde_json::json!({ "error": format!("Invalid options JSON: {e}") }),
+                            ),
                         )
                             .into_response();
                     }
                 },
                 Err(e) => {
+                    let _ = std::fs::remove_dir_all(&job_dir);
                     return (
                         StatusCode::BAD_REQUEST,
                         Json(
@@ -362,9 +427,10 @@ async fn handle_process(
     // Hardening: never trust local binary or file paths supplied in HTTP JSON
     options.ffmpeg_path = None;
     options.ffprobe_path = None;
-    options.interruption_path = None;
+    options.interruption_path = uploaded_intr_path.map(|p| p.display().to_string());
 
-    let Some(bytes) = file_bytes else {
+    let Some(input_path) = input_path else {
+        let _ = std::fs::remove_dir_all(&job_dir);
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": "Missing uploaded 'file' field." })),
@@ -372,37 +438,19 @@ async fn handle_process(
             .into_response();
     };
 
-    let job_num = state.next_id.fetch_add(1, Ordering::Relaxed) + 1;
-    let job_id = format!("job_{job_num}");
-    let job_dir = state.session_dir.path().join(&job_id);
-    if let Err(e) = std::fs::create_dir_all(&job_dir) {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
-            .into_response();
-    }
-
-    let input_path = job_dir.join(&file_name);
-    if let Err(e) = tokio::fs::write(&input_path, &bytes).await {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
-            .into_response();
-    }
-
-    if let Some(ib) = intr_bytes {
-        let intr_path = job_dir.join(format!("intr_{intr_name}"));
-        if tokio::fs::write(&intr_path, &ib).await.is_ok() {
-            options.interruption_path = Some(intr_path.display().to_string());
-        }
-    }
-
     if is_preview {
         options.preserve_video = false;
         options.loop_seconds = Some(options.loop_seconds.unwrap_or(5.0).clamp(2.0, 8.0));
         options.loops = Some(1);
+    }
+
+    if let Err(e) = options.validate() {
+        let _ = std::fs::remove_dir_all(&job_dir);
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response();
     }
 
     let preset = match options.resolve_preset() {
@@ -626,7 +674,7 @@ pub fn build_router(allowed_host: Option<String>) -> std::io::Result<Router> {
         .route("/api/preview", post(preview_handler))
         .route("/api/audio/{job_id}/{kind}", get(audio_handler))
         .route("/api/download/{job_id}", get(download_handler))
-        .layer(DefaultBodyLimit::max(512 * 1024 * 1024))
+        .layer(DefaultBodyLimit::max(MAX_BODY_LIMIT))
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),
             security_middleware,
