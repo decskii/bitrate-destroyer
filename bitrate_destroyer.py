@@ -26,6 +26,9 @@ from typing import Sequence
 DEFAULT_PROBE_TIMEOUT_SEC = 60.0
 DEFAULT_STAGE_TIMEOUT_SEC = 600.0
 MAX_LOOPS = 1000
+MAX_LOOP_SECONDS = 3600.0
+MAX_TOTAL_LOOP_DURATION_SEC = 7200.0
+MAX_CHIME_EVERY_SEC = 3600.0
 MIN_OVERDRIVE_DB = -24.0
 MAX_OVERDRIVE_DB = 36.0
 
@@ -281,19 +284,47 @@ def probe_audio(
 
     stream = streams[0]
     fmt = data.get("format") or {}
-    duration = float(fmt.get("duration") or 0.0)
-    size_bytes = int(fmt.get("size") or path.stat().st_size)
-    bitrate_bps = int(
-        stream.get("bit_rate")
-        or fmt.get("bit_rate")
+
+    def _safe_float(val: object, default: float = 0.0) -> float:
+        if val is None or val == "":
+            return default
+        try:
+            parsed = float(val)
+            return parsed if math.isfinite(parsed) else default
+        except (ValueError, TypeError):
+            return default
+
+    def _safe_int(val: object, default: int = 0) -> int:
+        if val is None or val == "":
+            return default
+        try:
+            return int(val)
+        except (ValueError, TypeError):
+            try:
+                parsed = float(val)
+                return int(parsed) if math.isfinite(parsed) else default
+            except (ValueError, TypeError):
+                return default
+
+    duration = max(0.0, _safe_float(fmt.get("duration"), 0.0))
+    try:
+        file_size = path.stat().st_size if path.is_file() else 0
+    except OSError as exc:
+        raise BitrateDestroyerError(
+            f"Failed to read file metadata for '{path}': {exc}"
+        ) from exc
+    size_bytes = _safe_int(fmt.get("size"), 0) or file_size
+    bitrate_bps = (
+        _safe_int(stream.get("bit_rate"), 0)
+        or _safe_int(fmt.get("bit_rate"), 0)
         or (int(size_bytes * 8 / duration) if duration > 0 else 0)
     )
     return AudioStats(
         duration_sec=duration,
         size_bytes=size_bytes,
         bitrate_bps=bitrate_bps,
-        sample_rate=int(stream.get("sample_rate") or 0),
-        channels=int(stream.get("channels") or 0),
+        sample_rate=_safe_int(stream.get("sample_rate"), 0),
+        channels=_safe_int(stream.get("channels"), 0),
         codec_name=str(stream.get("codec_name") or "unknown"),
     )
 
@@ -836,7 +867,12 @@ def destroy_audio_file(
     encoders = get_available_encoders(ffmpeg_exe)
     in_stats = probe_audio(ffprobe_exe, resolved_input)
 
-    resolved_output.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        resolved_output.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise BitrateDestroyerError(
+            f"Failed to create output directory '{resolved_output.parent}': {exc}"
+        ) from exc
 
     with tempfile.TemporaryDirectory(prefix="bitrate_destroyer_") as tmp:
         work_dir = Path(tmp)
@@ -919,6 +955,10 @@ def resolve_output_path(
     if output_arg is None:
         return input_path.with_name(default_name)
     if multi_input or output_arg.is_dir() or str(output_arg).endswith(("/", "\\")):
+        if output_arg.is_file():
+            raise BitrateDestroyerError(
+                f"Output path '{output_arg}' is an existing file; expected an output directory for batch mode."
+            )
         return output_arg / default_name
     if output_arg.suffix.lower() != ext:
         return output_arg.with_suffix(ext)
@@ -1104,15 +1144,30 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.loop_seconds is not None and (
-        not math.isfinite(args.loop_seconds) or args.loop_seconds <= 0
+        not math.isfinite(args.loop_seconds)
+        or args.loop_seconds <= 0
+        or args.loop_seconds > MAX_LOOP_SECONDS
     ):
-        parser.error("--loop-seconds must be a finite number greater than 0.")
+        parser.error(
+            f"--loop-seconds must be a finite number between 0 and {MAX_LOOP_SECONDS:.0f}."
+        )
     if args.loops < 1 or args.loops > MAX_LOOPS:
         parser.error(f"--loops must be between 1 and {MAX_LOOPS}.")
-    if args.chime_every is not None and (
-        not math.isfinite(args.chime_every) or args.chime_every <= 0
+    if (
+        args.loop_seconds is not None
+        and args.loop_seconds * args.loops > MAX_TOTAL_LOOP_DURATION_SEC
     ):
-        parser.error("--chime-every must be a finite number greater than 0.")
+        parser.error(
+            f"Total looped duration (--loop-seconds * --loops) cannot exceed {MAX_TOTAL_LOOP_DURATION_SEC:.0f}s."
+        )
+    if args.chime_every is not None and (
+        not math.isfinite(args.chime_every)
+        or args.chime_every <= 0
+        or args.chime_every > MAX_CHIME_EVERY_SEC
+    ):
+        parser.error(
+            f"--chime-every must be a finite number between 0 and {MAX_CHIME_EVERY_SEC:.0f}."
+        )
     if args.overdrive_db is not None and (
         not math.isfinite(args.overdrive_db)
         or not (MIN_OVERDRIVE_DB <= args.overdrive_db <= MAX_OVERDRIVE_DB)

@@ -5,14 +5,47 @@ use bitrate_destroyer_core::{
     resolve_output_path, AudioStats, DegradationPreset, DestroyOptions, DestroyResult,
     FfmpegHealth,
 };
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use tauri::http::{header, Response, StatusCode};
 use tauri::{AppHandle, Emitter, State};
+use tempfile::TempDir;
 
 static PREVIEW_COUNTER: AtomicU64 = AtomicU64::new(0);
+const MAX_SESSION_PREVIEWS: usize = 15;
+
+#[derive(Clone)]
+struct PreviewStore {
+    dir: Arc<TempDir>,
+    files: Arc<RwLock<VecDeque<PathBuf>>>,
+}
+
+impl PreviewStore {
+    fn new() -> Self {
+        let dir = TempDir::new().expect("failed to create preview temp directory");
+        Self {
+            dir: Arc::new(dir),
+            files: Arc::new(RwLock::new(VecDeque::new())),
+        }
+    }
+
+    fn path_for(&self, filename: &str) -> PathBuf {
+        self.dir.path().join(filename)
+    }
+
+    fn record_and_evict(&self, path: PathBuf) {
+        if let Ok(mut queue) = self.files.write() {
+            queue.push_back(path);
+            while queue.len() > MAX_SESSION_PREVIEWS {
+                if let Some(old) = queue.pop_front() {
+                    let _ = std::fs::remove_file(old);
+                }
+            }
+        }
+    }
+}
 
 #[derive(Clone, Default)]
 struct AllowedPaths(Arc<RwLock<HashSet<PathBuf>>>);
@@ -214,27 +247,29 @@ async fn destroy_file(
 async fn preview_file(
     app: AppHandle,
     allowed: State<'_, AllowedPaths>,
+    previews: State<'_, PreviewStore>,
     input_path: String,
     mut options: DestroyOptions,
 ) -> Result<DestroyResult, String> {
     let allowed = allowed.inner().clone();
+    let previews = previews.inner().clone();
     tokio::task::spawn_blocking(move || {
         let in_path = PathBuf::from(&input_path);
         allowed.allow(&in_path);
         options.preserve_video = false;
         options.loop_seconds = Some(options.loop_seconds.unwrap_or(5.0).clamp(2.0, 8.0));
         options.loops = Some(1);
+        options.validate().map_err(|e| e.to_string())?;
         let preset = options.resolve_preset().map_err(|e| e.to_string())?;
         let fmt = options.resolved_format().map_err(|e| e.to_string())?;
-        let preview_dir = std::env::temp_dir().join("holdline2006_previews");
-        let _ = std::fs::create_dir_all(&preview_dir);
         let seq = PREVIEW_COUNTER.fetch_add(1, Ordering::Relaxed) + 1;
-        let out_path = preview_dir.join(format!("preview_{seq}_{}.{fmt}", preset.id));
+        let out_path = previews.path_for(&format!("preview_{seq}_{}.{fmt}", preset.id));
         let res = destroy_audio_file_with_progress(&in_path, &out_path, &options, |progress| {
             let _ = app.emit("destroy-stage", &progress);
         })
         .map_err(|e| e.to_string())?;
         allowed.allow(&out_path);
+        previews.record_and_evict(out_path);
         Ok(res)
     })
     .await
@@ -242,9 +277,16 @@ async fn preview_file(
 }
 
 #[tauri::command]
-async fn save_as_copy(source_path: String) -> Result<Option<String>, String> {
+async fn save_as_copy(
+    allowed: State<'_, AllowedPaths>,
+    source_path: String,
+) -> Result<Option<String>, String> {
+    let allowed = allowed.inner().clone();
     tokio::task::spawn_blocking(move || {
         let src = PathBuf::from(&source_path);
+        if !allowed.is_allowed(&src) {
+            return Err("Access denied: path is not in the active session allowlist.".into());
+        }
         if !src.is_file() {
             return Err(format!("Output file no longer exists: '{}'", src.display()));
         }
@@ -287,8 +329,11 @@ async fn save_receipt_png(png_bytes: Vec<u8>) -> Result<Option<String>, String> 
 }
 
 #[tauri::command]
-fn reveal_in_folder(path: String) -> Result<(), String> {
+fn reveal_in_folder(allowed: State<'_, AllowedPaths>, path: String) -> Result<(), String> {
     let p = PathBuf::from(&path);
+    if !allowed.is_allowed(&p) {
+        return Err("Access denied: path is not in the active session allowlist.".into());
+    }
     #[cfg(target_os = "windows")]
     {
         std::process::Command::new("explorer")
@@ -337,6 +382,7 @@ fn guess_mime(path: &Path) -> &'static str {
 
 pub fn run() {
     let allowed_paths = AllowedPaths::default();
+    let preview_store = PreviewStore::new();
     let allowed_for_proto = allowed_paths.clone();
     #[cfg(windows)]
     let tauri_origin = "http://tauri.localhost";
@@ -345,6 +391,7 @@ pub fn run() {
 
     tauri::Builder::default()
         .manage(allowed_paths)
+        .manage(preview_store)
         .register_uri_scheme_protocol("pbx", move |_ctx, req| {
             let uri_str = req.uri().to_string();
             let parsed = url::Url::parse(&uri_str).ok();

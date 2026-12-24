@@ -175,7 +175,10 @@ class BitrateDestroyerTests(unittest.TestCase):
     def test_rejects_non_finite_and_unbounded_numeric_cli_args(self) -> None:
         for bad_args in (
             [str(self.sample_wav), "--loop-seconds", "nan"],
+            [str(self.sample_wav), "--loop-seconds", "99999"],
+            [str(self.sample_wav), "--loop-seconds", "600", "--loops", "20"],
             [str(self.sample_wav), "--chime-every", "inf"],
+            [str(self.sample_wav), "--chime-every", "99999"],
             [str(self.sample_wav), "--overdrive-db", "nan"],
             [str(self.sample_wav), "--overdrive-db", "999"],
             [str(self.sample_wav), "--loops", "999999"],
@@ -184,6 +187,22 @@ class BitrateDestroyerTests(unittest.TestCase):
                 bd.main(bad_args)
             self.assertEqual(ctx.exception.code, 2)
 
+    def test_probe_audio_handles_malformed_ffprobe_metadata(self) -> None:
+        from unittest.mock import patch
+
+        fake_proc = subprocess.CompletedProcess(
+            args=["ffprobe"],
+            returncode=0,
+            stdout='{"streams":[{"codec_name":"mp3","sample_rate":"N/A","channels":"bad","bit_rate":"N/A"}],"format":{"duration":"N/A","size":"bad","bit_rate":"N/A"}}',
+            stderr="",
+        )
+        with patch("bitrate_destroyer.subprocess.run", return_value=fake_proc):
+            stats = bd.probe_audio("ffprobe", self.sample_wav)
+        self.assertEqual(stats.duration_sec, 0.0)
+        self.assertEqual(stats.sample_rate, 0)
+        self.assertEqual(stats.channels, 0)
+        self.assertGreater(stats.size_bytes, 0)
+
     def test_handles_leading_dash_filename_safely(self) -> None:
         dash_input = self.work / "-dash_track.wav"
         shutil.copy(self.sample_wav, dash_input)
@@ -191,6 +210,16 @@ class BitrateDestroyerTests(unittest.TestCase):
         rc = bd.main([str(dash_input), "--bitrate-only", "-o", str(out_mp3)])
         self.assertEqual(rc, 0)
         self.assertTrue(out_mp3.is_file())
+
+    def test_batch_mode_rejects_existing_file_as_output_directory(self) -> None:
+        second_wav = self.work / "second.wav"
+        shutil.copy(self.sample_wav, second_wav)
+        existing_file = self.work / "not_a_dir.mp3"
+        existing_file.write_bytes(b"placeholder")
+        rc = bd.main(
+            [str(self.sample_wav), str(second_wav), "-o", str(existing_file)]
+        )
+        self.assertEqual(rc, 1)
 
 
 if __name__ == "__main__":
