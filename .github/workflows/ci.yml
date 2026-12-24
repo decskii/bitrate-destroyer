@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, feat/rust-gui]
+    branches: [main]
   pull_request:
     branches: [main]
   schedule:
@@ -39,10 +39,10 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Install FFmpeg
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ffmpeg
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: "gui -> target"
 
       - name: Check Rust formatting
         run: cargo fmt --manifest-path gui/Cargo.toml --all -- --check
@@ -55,14 +55,13 @@ jobs:
 
   security-audit:
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      checks: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: RustSec cargo-audit check
-        uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2.0.0
+      - name: Install prebuilt cargo-audit
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
         with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-          working-directory: gui
+          tool: cargo-audit
+
+      - name: Run RustSec cargo-audit
+        run: cargo audit --file gui/Cargo.lock
