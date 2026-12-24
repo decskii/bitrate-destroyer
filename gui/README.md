@@ -42,10 +42,14 @@ Optional flags for web mode:
 ## Security, TLS/SSL & Cloudflare Tunnel Readiness
 
 - **Localhost-only binding**: Web mode binds strictly to `127.0.0.1` with `Host` (DNS rebinding) and `Origin`/`Sec-Fetch-Site` (CSRF) enforcement.
+- **Defense in depth**: Opaque 128-bit random job IDs prevent sequential job enumeration, and concurrent processing is capped at 4 active jobs (`429 Too Many Requests` when saturated).
 - **OWASP Headers**: Strict `Content-Security-Policy`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Cross-Origin-Resource-Policy: same-origin`, `Permissions-Policy`, and `Cache-Control: no-store` on `/api/*`.
 - **TLS/SSL & Cloudflare Tunnel**: When fronted by Cloudflare Tunnel (`cloudflared tunnel --url http://127.0.0.1:4747`) or any TLS reverse proxy (Caddy/nginx) with `--allowed-host yourdomain.com`:
   - `Strict-Transport-Security` (HSTS) is automatically emitted whenever `X-Forwarded-Proto: https` is present.
-  - Recommended Cloudflare settings: **SSL/TLS Mode = Full (Strict)**, **Always Use HTTPS = On**, **Minimum TLS Version = 1.2+**, and **Cloudflare Access** (Zero Trust) if restricting access to yourself/friends.
+  - Recommended Cloudflare settings: **SSL/TLS Mode = Full (Strict)**, **Always Use HTTPS = On**, **Minimum TLS Version = 1.2+**, and **Cloudflare Access** (Zero Trust) to authenticate callers.
+
+> [!WARNING]
+> **Unauthenticated public exposure is unsupported.** `Host`, `Origin`, and `Sec-Fetch-Site` checks prevent DNS rebinding and CSRF, **not** unauthenticated access. Always put `--allowed-host` behind external authentication (such as Cloudflare Access or reverse-proxy basic/OIDC auth) before exposing web mode beyond loopback.
 
 ## Release Builds & Checksums
 

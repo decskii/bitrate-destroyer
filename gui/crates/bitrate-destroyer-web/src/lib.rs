@@ -3,9 +3,14 @@
 //! Security controls:
 //! - Strict loopback binding (127.0.0.1) + Host header validation (blocks DNS rebinding)
 //! - Origin & Sec-Fetch-Site validation on POST (blocks cross-origin CSRF from other tabs)
+//! - Opaque random job IDs + bounded concurrency (defense in depth; NOT authentication)
 //! - OWASP security response headers (CSP, nosniff, X-Frame-Options, CORP, Referrer-Policy)
 //! - Strips HTTP-supplied binary/file path overrides (no remote binary execution or local file read)
 //! - Bounded temp job retention (evicts oldest jobs beyond MAX_SESSION_JOBS)
+//!
+//! IMPORTANT: Host/Origin checks do not authenticate callers. Exposing web mode via
+//! `--allowed-host` without an external authentication gate (e.g. Cloudflare Access or
+//! reverse-proxy auth) is unsupported.
 
 use axum::extract::{DefaultBodyLimit, Multipart, Path as AxumPath, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
@@ -18,10 +23,12 @@ use bitrate_destroyer_core::{
     resolve_output_path, DestroyOptions, DestroyResult, DestroyerError, StageProgress,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, VecDeque};
+use std::hash::{BuildHasher, Hasher};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use tempfile::TempDir;
 use tokio::io::AsyncWriteExt;
@@ -30,6 +37,7 @@ const INDEX_HTML: &str = include_str!("../../../ui/index.html");
 const STYLE_CSS: &str = include_str!("../../../ui/style.css");
 const APP_JS: &str = include_str!("../../../ui/app.js");
 const MAX_SESSION_JOBS: usize = 25;
+const MAX_CONCURRENT_JOBS: usize = 4;
 const MAX_UPLOAD_BYTES: usize = 100 * 1024 * 1024; // 100 MB per media upload
 const MAX_INTERRUPTION_BYTES: usize = 15 * 1024 * 1024; // 15 MB per interruption clip
 const MAX_BODY_LIMIT: usize = MAX_UPLOAD_BYTES + MAX_INTERRUPTION_BYTES + 2 * 1024 * 1024;
@@ -48,6 +56,7 @@ struct AppState {
     jobs: RwLock<HashMap<String, JobRecord>>,
     job_order: RwLock<VecDeque<String>>,
     next_id: AtomicU64,
+    active_jobs: AtomicUsize,
     current_stage: RwLock<Option<StageProgress>>,
     active_cancels: RwLock<HashMap<String, Arc<AtomicBool>>>,
     allowed_host: Option<String>,
@@ -386,13 +395,61 @@ async fn stream_field_to_file(
     Ok(written)
 }
 
+fn generate_job_id(next_id: &AtomicU64) -> String {
+    let seq = next_id.fetch_add(1, Ordering::Relaxed);
+    let mut h1 = RandomState::new().build_hasher();
+    h1.write_u64(seq);
+    let mut h2 = RandomState::new().build_hasher();
+    h2.write_u64(seq.rotate_left(17));
+    format!("job_{:016x}{:016x}", h1.finish(), h2.finish())
+}
+
+struct ConcurrencyGuard<'a> {
+    counter: &'a AtomicUsize,
+}
+
+impl<'a> ConcurrencyGuard<'a> {
+    fn try_acquire(counter: &'a AtomicUsize, limit: usize) -> Option<Self> {
+        let mut current = counter.load(Ordering::Relaxed);
+        loop {
+            if current >= limit {
+                return None;
+            }
+            match counter.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Some(Self { counter }),
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+
+impl Drop for ConcurrencyGuard<'_> {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::Release);
+    }
+}
+
 async fn handle_process(
     state: Arc<AppState>,
     mut multipart: Multipart,
     is_preview: bool,
 ) -> Response {
-    let job_num = state.next_id.fetch_add(1, Ordering::Relaxed) + 1;
-    let job_id = format!("job_{job_num}");
+    let Some(_slot) = ConcurrencyGuard::try_acquire(&state.active_jobs, MAX_CONCURRENT_JOBS) else {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(serde_json::json!({
+                "error": "Too many concurrent processing jobs. Please wait and retry."
+            })),
+        )
+            .into_response();
+    };
+
+    let job_id = generate_job_id(&state.next_id);
     let job_dir = state.session_dir.path().join(&job_id);
     if let Err(e) = std::fs::create_dir_all(&job_dir) {
         return (
@@ -743,6 +800,7 @@ pub fn build_router(allowed_host: Option<String>) -> std::io::Result<Router> {
         jobs: RwLock::new(HashMap::new()),
         job_order: RwLock::new(VecDeque::new()),
         next_id: AtomicU64::new(0),
+        active_jobs: AtomicUsize::new(0),
         current_stage: RwLock::new(None),
         active_cancels: RwLock::new(HashMap::new()),
         allowed_host,
@@ -777,12 +835,18 @@ pub async fn serve_with_host(
     open_browser: bool,
     allowed_host: Option<String>,
 ) -> std::io::Result<()> {
+    let has_extra_host = allowed_host.is_some();
     let app = build_router(allowed_host)?;
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let bound_port = listener.local_addr()?.port();
     let url = format!("http://127.0.0.1:{bound_port}");
     println!("HOLD-LINE 2006 Web Console listening on {url}");
+    if has_extra_host {
+        eprintln!(
+            "WARNING: --allowed-host does NOT authenticate callers. Protect this endpoint with external authentication (e.g. Cloudflare Access or reverse-proxy auth) before exposing it beyond loopback."
+        );
+    }
     println!("Press Ctrl+C to hang up.");
 
     if open_browser {
@@ -826,6 +890,7 @@ mod tests {
             jobs: RwLock::new(HashMap::new()),
             job_order: RwLock::new(VecDeque::new()),
             next_id: AtomicU64::new(0),
+            active_jobs: AtomicUsize::new(0),
             current_stage: RwLock::new(None),
             active_cancels: RwLock::new(HashMap::new()),
             allowed_host: None,
@@ -841,5 +906,78 @@ mod tests {
         assert!(cancel_job(&state, Some("job-a")));
         assert!(flag_a.load(Ordering::Relaxed));
         assert!(!flag_b.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn test_job_ids_are_opaque_and_unique() {
+        let counter = AtomicU64::new(0);
+        let a = generate_job_id(&counter);
+        let b = generate_job_id(&counter);
+        assert_ne!(a, b);
+        assert!(a.starts_with("job_"));
+        assert_eq!(a.len(), 4 + 32);
+        assert!(a[4..].chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(a, "job_1");
+    }
+
+    async fn send_raw_request(addr: SocketAddr, req: &str) -> String {
+        use tokio::io::AsyncReadExt;
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf).await.unwrap();
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    #[tokio::test]
+    async fn test_router_rejects_disallowed_host_and_origin() {
+        let app = build_router(Some("pbx.example.com".into())).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // 1. Disallowed Host rejected on GET /api/presets
+        let resp = send_raw_request(
+            addr,
+            "GET /api/presets HTTP/1.1\r\nHost: evil.example.com\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 403 Forbidden"), "resp={resp}");
+
+        // 2. Disallowed Host rejected on job audio route
+        let resp = send_raw_request(
+            addr,
+            "GET /api/audio/job_1/original HTTP/1.1\r\nHost: evil.example.com\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 403 Forbidden"), "resp={resp}");
+
+        // 3. Cross-origin POST rejected on /api/cancel
+        let resp = send_raw_request(
+            addr,
+            "POST /api/cancel HTTP/1.1\r\nHost: pbx.example.com\r\nOrigin: https://evil.example.com\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 403 Forbidden"), "resp={resp}");
+
+        // 4. Cross-site Sec-Fetch-Site rejected on POST /api/cancel
+        let resp = send_raw_request(
+            addr,
+            "POST /api/cancel HTTP/1.1\r\nHost: pbx.example.com\r\nOrigin: https://pbx.example.com\r\nSec-Fetch-Site: cross-site\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 403 Forbidden"), "resp={resp}");
+
+        // 5. Allowed Host + Origin accepted on POST /api/cancel
+        let resp = send_raw_request(
+            addr,
+            "POST /api/cancel HTTP/1.1\r\nHost: pbx.example.com\r\nOrigin: https://pbx.example.com\r\nSec-Fetch-Site: same-origin\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "resp={resp}");
+
+        server.abort();
     }
 }
