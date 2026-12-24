@@ -17,7 +17,7 @@ use bitrate_destroyer_core::{
     all_presets, check_ffmpeg_health, destroy_audio_file_with_control, find_binary, probe_audio,
     resolve_output_path, DestroyOptions, DestroyResult, DestroyerError, StageProgress,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -49,8 +49,45 @@ struct AppState {
     job_order: RwLock<VecDeque<String>>,
     next_id: AtomicU64,
     current_stage: RwLock<Option<StageProgress>>,
-    cancel_flag: Arc<AtomicBool>,
+    active_cancels: RwLock<HashMap<String, Arc<AtomicBool>>>,
     allowed_host: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct CancelRequest {
+    job_id: Option<String>,
+}
+
+fn sanitize_client_job_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return None;
+    }
+    if trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+    {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
+fn cancel_job(state: &AppState, target_job_id: Option<&str>) -> bool {
+    let Ok(guard) = state.active_cancels.read() else {
+        return false;
+    };
+    if let Some(id) = target_job_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(flag) = guard.get(id) {
+            flag.store(true, Ordering::Relaxed);
+            return true;
+        }
+        return false;
+    }
+    for flag in guard.values() {
+        flag.store(true, Ordering::Relaxed);
+    }
+    !guard.is_empty()
 }
 
 #[derive(Serialize)]
@@ -259,11 +296,15 @@ async fn stage_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse 
     Json(stage)
 }
 
-async fn cancel_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    state.cancel_flag.store(true, Ordering::Relaxed);
+async fn cancel_handler(
+    State(state): State<Arc<AppState>>,
+    body: Option<Json<CancelRequest>>,
+) -> impl IntoResponse {
+    let target = body.and_then(|Json(req)| req.job_id);
+    let cancelled = cancel_job(&state, target.as_deref());
     (
         StatusCode::OK,
-        Json(serde_json::json!({ "cancelled": true })),
+        Json(serde_json::json!({ "cancelled": cancelled })),
     )
 }
 
@@ -363,6 +404,7 @@ async fn handle_process(
 
     let mut input_path: Option<PathBuf> = None;
     let mut uploaded_intr_path: Option<PathBuf> = None;
+    let mut cancel_key: Option<String> = None;
     let mut options = DestroyOptions::default();
 
     while let Ok(Some(mut field)) = multipart.next_field().await {
@@ -403,6 +445,10 @@ async fn handle_process(
                     let _ = std::fs::remove_dir_all(&job_dir);
                     return (code, Json(serde_json::json!({ "error": msg }))).into_response();
                 }
+            }
+        } else if name == "client_job_id" {
+            if let Ok(text) = field.text().await {
+                cancel_key = sanitize_client_job_id(&text);
             }
         } else if name == "options" {
             match field.text().await {
@@ -487,8 +533,11 @@ async fn handle_process(
     let out_dir = job_dir.join("out");
     let opts_clone = options.clone();
     let state_for_progress = Arc::clone(&state);
-    let cancel_arc = state.cancel_flag.clone();
-    cancel_arc.store(false, Ordering::Relaxed);
+    let cancel_id = cancel_key.unwrap_or_else(|| job_id.clone());
+    let cancel_arc = Arc::new(AtomicBool::new(false));
+    if let Ok(mut guard) = state.active_cancels.write() {
+        guard.insert(cancel_id.clone(), Arc::clone(&cancel_arc));
+    }
 
     let res = tokio::task::spawn_blocking(move || {
         let has_video = if opts_clone.preserve_video {
@@ -530,6 +579,10 @@ async fn handle_process(
         Ok::<_, DestroyerError>((output_path, download_name, result))
     })
     .await;
+
+    if let Ok(mut guard) = state.active_cancels.write() {
+        guard.remove(&cancel_id);
+    }
 
     match res {
         Ok(Ok((output_path, download_name, result))) => {
@@ -691,7 +744,7 @@ pub fn build_router(allowed_host: Option<String>) -> std::io::Result<Router> {
         job_order: RwLock::new(VecDeque::new()),
         next_id: AtomicU64::new(0),
         current_stage: RwLock::new(None),
-        cancel_flag: Arc::new(AtomicBool::new(false)),
+        active_cancels: RwLock::new(HashMap::new()),
         allowed_host,
     });
 
@@ -764,5 +817,29 @@ mod tests {
         assert!(!is_allowed_origin("https://evil.example.com", None));
         assert!(!is_allowed_origin("http://evil.com", None));
         assert!(!is_allowed_origin("null", None));
+    }
+
+    #[test]
+    fn test_per_job_cancel_does_not_affect_other_jobs() {
+        let state = AppState {
+            session_dir: TempDir::new().unwrap(),
+            jobs: RwLock::new(HashMap::new()),
+            job_order: RwLock::new(VecDeque::new()),
+            next_id: AtomicU64::new(0),
+            current_stage: RwLock::new(None),
+            active_cancels: RwLock::new(HashMap::new()),
+            allowed_host: None,
+        };
+        let flag_a = Arc::new(AtomicBool::new(false));
+        let flag_b = Arc::new(AtomicBool::new(false));
+        {
+            let mut g = state.active_cancels.write().unwrap();
+            g.insert("job-a".into(), Arc::clone(&flag_a));
+            g.insert("job-b".into(), Arc::clone(&flag_b));
+        }
+
+        assert!(cancel_job(&state, Some("job-a")));
+        assert!(flag_a.load(Ordering::Relaxed));
+        assert!(!flag_b.load(Ordering::Relaxed));
     }
 }

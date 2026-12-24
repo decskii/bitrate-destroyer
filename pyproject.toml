@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=64"]
+requires = ["setuptools>=64,<83"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -26,3 +26,6 @@ bitrate-destroyer = "bitrate_destroyer:main"
 
 [tool.setuptools]
 py-modules = ["bitrate_destroyer"]
+
+[tool.setuptools.data-files]
+"share/bitrate-destroyer" = ["presets.json"]

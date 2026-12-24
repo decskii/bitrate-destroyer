@@ -137,6 +137,9 @@ python bitrate_destroyer.py ./tracks/*.mp3 -o ./destroyed/
 python -m unittest discover -s tests -v
 ```
 
+> [!NOTE]
+> Raw AMR-NB encoding (`--format amr` / `libopencore_amrnb`) is environment-dependent across FFmpeg builds: `test_output_format_amr` runs whenever `libopencore_amrnb` is present and skips otherwise, while `test_amr_fallback_path_and_strict_mode` always verifies fallback and `--strict-codecs` behavior unconditionally.
+
 ## License
 
 - Code: [MIT License](LICENSE)

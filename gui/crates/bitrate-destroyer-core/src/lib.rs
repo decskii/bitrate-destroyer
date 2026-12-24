@@ -1667,4 +1667,31 @@ mod tests {
             assert!(!output.exists());
         }
     }
+
+    #[test]
+    fn test_atomic_commit_replaces_existing_output() {
+        let tmp = TempDir::new().unwrap();
+        let dest = tmp.path().join("existing.mp3");
+        std::fs::write(&dest, b"old-content").unwrap();
+
+        let mut staged = tempfile::Builder::new()
+            .prefix(".holdline_tmp_")
+            .suffix(".mp3")
+            .tempfile_in(tmp.path())
+            .unwrap();
+        std::io::Write::write_all(&mut staged, b"new-content").unwrap();
+
+        commit_staged_file(staged, &dest).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"new-content");
+        let leftovers: Vec<_> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".holdline_tmp_")
+            })
+            .collect();
+        assert!(leftovers.is_empty());
+    }
 }

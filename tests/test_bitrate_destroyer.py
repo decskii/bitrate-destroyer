@@ -291,6 +291,20 @@ class BitrateDestroyerTests(unittest.TestCase):
             with self.assertRaises(bd.BitrateDestroyerError):
                 bd.probe_audio("ffprobe", self.sample_wav, timeout_sec=1)
 
+    def test_atomic_output_replaces_existing_file(self) -> None:
+        out_mp3 = self.work / "already_exists.mp3"
+        out_mp3.write_bytes(b"stale previous content")
+        _, out_stats, _ = bd.destroy_audio_file(
+            self.sample_wav,
+            out_mp3,
+            bd.PRESETS["dvla-dwp"],
+            bitrate_only=True,
+        )
+        self.assertIsNotNone(out_stats)
+        self.assertEqual(out_stats.codec_name, "mp3")
+        self.assertNotEqual(out_mp3.read_bytes(), b"stale previous content")
+        self.assertEqual(list(self.work.glob(".bitrate_destroyer_*")), [])
+
 
 if __name__ == "__main__":
     unittest.main()
