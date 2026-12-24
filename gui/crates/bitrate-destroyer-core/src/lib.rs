@@ -6,10 +6,14 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use thiserror::Error;
+
+pub const DEFAULT_STAGE_TIMEOUT_SEC: u64 = 600;
 
 pub const VALID_MP3_BITRATES: &[&str] = &["8k", "16k", "24k", "32k", "40k", "48k", "56k", "64k"];
 pub const VALID_OUTPUT_FORMATS: &[&str] = &["mp3", "amr", "wav"];
@@ -395,7 +399,9 @@ pub fn get_preset(id: &str) -> Result<DegradationPreset> {
         "airport-pa" => Ok(DegradationPreset::airport_pa()),
         "car-bluetooth" => Ok(DegradationPreset::car_bluetooth()),
         "answering-machine" => Ok(DegradationPreset::answering_machine()),
-        other => Err(DestroyerError::Message(format!("Unknown preset '{other}'."))),
+        other => Err(DestroyerError::Message(format!(
+            "Unknown preset '{other}'."
+        ))),
     }
 }
 
@@ -422,6 +428,7 @@ pub struct DestroyOptions {
     pub no_hiss: bool,
     pub no_hum: bool,
     pub strict_codecs: bool,
+    pub stage_timeout_sec: Option<u64>,
     pub ffmpeg_path: Option<String>,
     pub ffprobe_path: Option<String>,
 }
@@ -738,7 +745,11 @@ pub fn probe_audio(ffprobe_bin: &Path, path: &Path) -> Result<AudioStats> {
     let file_size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     let size_bytes = {
         let probed = parse_u64(fmt.and_then(|f| f.get("size")));
-        if probed > 0 { probed } else { file_size }
+        if probed > 0 {
+            probed
+        } else {
+            file_size
+        }
     };
     let bitrate_bps = {
         let s_br = parse_u64(audio_stream.get("bit_rate"));
@@ -772,8 +783,7 @@ pub fn probe_audio(ffprobe_bin: &Path, path: &Path) -> Result<AudioStats> {
 pub fn build_chime_expr(interval_sec: f64) -> String {
     let t_mod = format!("mod(t\\,{interval_sec:.3})");
     let note1 = format!("between({t_mod}\\,0\\,0.14)*sin(2*PI*523.25*t)*exp(-10*{t_mod})");
-    let note2 =
-        format!("between({t_mod}\\,0.14\\,0.34)*sin(2*PI*659.25*t)*exp(-9*({t_mod}-0.14))");
+    let note2 = format!("between({t_mod}\\,0.14\\,0.34)*sin(2*PI*659.25*t)*exp(-9*({t_mod}-0.14))");
     format!("gte(t\\,{interval_sec:.3})*0.16*({note1}+{note2})")
 }
 
@@ -791,6 +801,7 @@ pub fn build_signal_dropout_filter(signal_bars: u8) -> Option<String> {
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn build_pstn_filtergraph(
     preset: &DegradationPreset,
     duration_hint_sec: f64,
@@ -1009,6 +1020,7 @@ pub fn resolve_output_path(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn plan_pipeline_stages(
     ffmpeg_bin: &Path,
     input_path: &Path,
@@ -1299,8 +1311,10 @@ pub fn plan_pipeline_stages(
             }
         }
 
-        let mut current_input_args =
-            vec!["-i".to_string(), current_file.to_string_lossy().into_owned()];
+        let mut current_input_args = vec![
+            "-i".to_string(),
+            current_file.to_string_lossy().into_owned(),
+        ];
 
         if use_gsm {
             if encoders.contains("libgsm") {
@@ -1577,6 +1591,12 @@ where
 
     let total_stages = stages.len();
     let stage_codes: Vec<String> = stages.iter().map(|s| s.code.clone()).collect();
+    let timeout = Duration::from_secs(
+        options
+            .stage_timeout_sec
+            .unwrap_or(DEFAULT_STAGE_TIMEOUT_SEC)
+            .clamp(5, 3600),
+    );
 
     for (idx, stage) in stages.iter().enumerate() {
         on_stage(StageProgress {
@@ -1587,15 +1607,42 @@ where
         });
 
         let mut cmd = hidden_command(&stage.args[0]);
-        cmd.args(&stage.args[1..]);
-        let output = cmd.output()?;
-        if !output.status.success() {
+        cmd.args(&stage.args[1..])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+
+        let mut child = cmd.spawn()?;
+        let started = Instant::now();
+        let status = loop {
+            if let Some(st) = child.try_wait()? {
+                break st;
+            }
+            if started.elapsed() >= timeout {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(DestroyerError::Message(format!(
+                    "FFmpeg timed out after {}s at stage {}/{} ({}).",
+                    timeout.as_secs(),
+                    idx + 1,
+                    total_stages,
+                    stage.label
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        };
+
+        if !status.success() {
+            let mut err_buf = String::new();
+            if let Some(mut stderr) = child.stderr.take() {
+                let _ = stderr.read_to_string(&mut err_buf);
+            }
             return Err(DestroyerError::Message(format!(
                 "FFmpeg failed at stage {}/{} ({}): {}",
                 idx + 1,
                 total_stages,
                 stage.label,
-                String::from_utf8_lossy(&output.stderr).trim()
+                err_buf.trim()
             )));
         }
     }

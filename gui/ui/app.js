@@ -71,6 +71,7 @@
   let waveformStartSec = 0;
   let waveformEndSec = 0;
   let lastReceiptItem = null;
+  let lastModalTrigger = null;
   let analyserNode = null;
   let analyserData = null;
   let audioGraphReady = false;
@@ -1214,11 +1215,41 @@
     ctx.fillText("CALLER #47 · THANK YOU FOR HOLDING", w / 2, by + 54);
   }
 
+  function trapFocusInModal(modalEl, e) {
+    if (e.key !== "Tab") return;
+    const focusables = Array.from(
+      modalEl.querySelectorAll(
+        'button:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])'
+      )
+    ).filter((el) => el.offsetParent !== null);
+    if (focusables.length === 0) return;
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    if (e.shiftKey && document.activeElement === first) {
+      e.preventDefault();
+      last.focus();
+    } else if (!e.shiftKey && document.activeElement === last) {
+      e.preventDefault();
+      first.focus();
+    }
+  }
+
+  function closeAllModals() {
+    $("settings-modal").classList.add("hidden");
+    $("receipt-modal").classList.add("hidden");
+    if (lastModalTrigger && typeof lastModalTrigger.focus === "function") {
+      lastModalTrigger.focus();
+      lastModalTrigger = null;
+    }
+  }
+
   function openReceiptModal(item) {
     lastReceiptItem = item;
+    lastModalTrigger = document.activeElement;
     drawThermalReceipt(item);
     $("receipt-feedback").textContent = "";
     $("receipt-modal").classList.remove("hidden");
+    $("btn-close-receipt").focus();
   }
 
   // A/B Line Monitor
@@ -1402,6 +1433,7 @@
 
     // Settings Modal
     $("btn-settings").addEventListener("click", () => {
+      lastModalTrigger = document.activeElement;
       $("set-show-rack").checked = Boolean(settings.showEngineerRack);
       $("set-sfx").checked = settings.sfxEnabled;
       $("set-output-mode").value = settings.outputMode;
@@ -1410,13 +1442,16 @@
       $("set-ffprobe").value = settings.ffprobePath;
       $("custom-folder-row").classList.toggle("hidden", settings.outputMode !== "folder");
       $("settings-modal").classList.remove("hidden");
+      $("btn-close-settings").focus();
     });
 
-    const closeModal = () => $("settings-modal").classList.add("hidden");
-    $("btn-close-settings").addEventListener("click", closeModal);
+    $("btn-close-settings").addEventListener("click", closeAllModals);
     $("settings-modal").addEventListener("click", (e) => {
-      if (e.target === $("settings-modal")) closeModal();
+      if (e.target === $("settings-modal")) closeAllModals();
     });
+    $("settings-modal").addEventListener("keydown", (e) =>
+      trapFocusInModal($("settings-modal"), e)
+    );
 
     $("set-show-rack").addEventListener("change", (e) => {
       settings.showEngineerRack = e.target.checked;
@@ -1507,8 +1542,7 @@
     });
     document.addEventListener("keydown", (e) => {
       if (e.key === "Escape") {
-        $("settings-modal").classList.add("hidden");
-        $("receipt-modal").classList.add("hidden");
+        closeAllModals();
       }
     });
     $("btn-browse").addEventListener("click", openPicker);
@@ -1671,11 +1705,13 @@
         (active && active.previewResult ? active.previewResult : null);
       if (item && item.result) openReceiptModal(item);
     });
-    const closeReceipt = () => $("receipt-modal").classList.add("hidden");
-    $("btn-close-receipt").addEventListener("click", closeReceipt);
+    $("btn-close-receipt").addEventListener("click", closeAllModals);
     $("receipt-modal").addEventListener("click", (e) => {
-      if (e.target === $("receipt-modal")) closeReceipt();
+      if (e.target === $("receipt-modal")) closeAllModals();
     });
+    $("receipt-modal").addEventListener("keydown", (e) =>
+      trapFocusInModal($("receipt-modal"), e)
+    );
     $("btn-copy-receipt-txt").addEventListener("click", async () => {
       if (!lastReceiptItem) return;
       try {

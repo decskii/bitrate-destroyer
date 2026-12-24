@@ -45,6 +45,7 @@ struct AppState {
     job_order: RwLock<VecDeque<String>>,
     next_id: AtomicU64,
     current_stage: RwLock<Option<StageProgress>>,
+    allowed_host: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -53,25 +54,62 @@ struct WebDestroyResponse {
     result: DestroyResult,
 }
 
-pub fn is_allowed_host(host: &str) -> bool {
-    let bare = host.split(':').next().unwrap_or("").trim().to_ascii_lowercase();
-    matches!(bare.as_str(), "127.0.0.1" | "localhost" | "[::1]")
+pub fn is_allowed_host(host: &str, extra_host: Option<&str>) -> bool {
+    let bare = host
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if matches!(bare.as_str(), "127.0.0.1" | "localhost" | "[::1]") {
+        return true;
+    }
+    if let Some(extra) = extra_host {
+        let extra_bare = extra
+            .split(':')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if !extra_bare.is_empty() && bare == extra_bare {
+            return true;
+        }
+    }
+    false
 }
 
-pub fn is_allowed_origin(origin: &str) -> bool {
+pub fn is_allowed_origin(origin: &str, extra_host: Option<&str>) -> bool {
     let lower = origin.trim().to_ascii_lowercase();
-    let Some(rest) = lower.strip_prefix("http://") else {
-        return false;
-    };
-    is_allowed_host(rest)
+    if let Some(rest) = lower.strip_prefix("http://") {
+        return is_allowed_host(rest, extra_host);
+    }
+    if let Some(rest) = lower.strip_prefix("https://") {
+        return is_allowed_host(rest, extra_host);
+    }
+    false
 }
 
-async fn security_middleware(req: Request, next: Next) -> Response {
+async fn security_middleware(
+    State(state): State<Arc<AppState>>,
+    req: Request,
+    next: Next,
+) -> Response {
     let path = req.uri().path().to_string();
+    let extra = state.allowed_host.as_deref();
+    let is_https = req
+        .headers()
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.eq_ignore_ascii_case("https"))
+        .unwrap_or(false);
 
-    // 1. DNS rebinding protection: Host must be localhost / 127.0.0.1
-    if let Some(host) = req.headers().get(header::HOST).and_then(|v| v.to_str().ok()) {
-        if !is_allowed_host(host) {
+    // 1. DNS rebinding protection: Host must be localhost/127.0.0.1 or configured --allowed-host
+    if let Some(host) = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+    {
+        if !is_allowed_host(host, extra) {
             return (
                 StatusCode::FORBIDDEN,
                 Json(serde_json::json!({ "error": "Forbidden Host header." })),
@@ -87,7 +125,7 @@ async fn security_middleware(req: Request, next: Next) -> Response {
             .get(header::ORIGIN)
             .and_then(|v| v.to_str().ok())
         {
-            if !is_allowed_origin(origin) {
+            if !is_allowed_origin(origin, extra) {
                 return (
                     StatusCode::FORBIDDEN,
                     Json(serde_json::json!({ "error": "Cross-origin POST rejected." })),
@@ -135,6 +173,12 @@ async fn security_middleware(req: Request, next: Next) -> Response {
         "permissions-policy",
         HeaderValue::from_static("camera=(), microphone=(), geolocation=()"),
     );
+    if is_https {
+        headers.insert(
+            header::STRICT_TRANSPORT_SECURITY,
+            HeaderValue::from_static("max-age=31536000; includeSubDomains"),
+        );
+    }
     if path.starts_with("/api/") {
         headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     }
@@ -189,12 +233,18 @@ async fn index_handler() -> Html<&'static str> {
 }
 
 async fn css_handler() -> impl IntoResponse {
-    ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], STYLE_CSS)
+    (
+        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+        STYLE_CSS,
+    )
 }
 
 async fn js_handler() -> impl IntoResponse {
     (
-        [(header::CONTENT_TYPE, "application/javascript; charset=utf-8")],
+        [(
+            header::CONTENT_TYPE,
+            "application/javascript; charset=utf-8",
+        )],
         APP_JS,
     )
 }
@@ -299,7 +349,9 @@ async fn handle_process(
                 Err(e) => {
                     return (
                         StatusCode::BAD_REQUEST,
-                        Json(serde_json::json!({ "error": format!("Failed reading options: {e}") })),
+                        Json(
+                            serde_json::json!({ "error": format!("Failed reading options: {e}") }),
+                        ),
                     )
                         .into_response();
                 }
@@ -349,7 +401,7 @@ async fn handle_process(
 
     if is_preview {
         options.preserve_video = false;
-        options.loop_seconds = Some(options.loop_seconds.unwrap_or(5.0).min(8.0).max(2.0));
+        options.loop_seconds = Some(options.loop_seconds.unwrap_or(5.0).clamp(2.0, 8.0));
         options.loops = Some(1);
     }
 
@@ -389,23 +441,24 @@ async fn handle_process(
         } else {
             false
         };
-        let output_path =
-            resolve_output_path(&in_clone, Some(&out_dir), &preset, &output_format, has_video);
+        let output_path = resolve_output_path(
+            &in_clone,
+            Some(&out_dir),
+            &preset,
+            &output_format,
+            has_video,
+        );
         let download_name = output_path
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("destroyed.mp3")
             .to_string();
-        let result = destroy_audio_file_with_progress(
-            &in_clone,
-            &output_path,
-            &opts_clone,
-            |progress| {
+        let result =
+            destroy_audio_file_with_progress(&in_clone, &output_path, &opts_clone, |progress| {
                 if let Ok(mut g) = state_for_progress.current_stage.write() {
                     *g = Some(progress);
                 }
-            },
-        )?;
+            })?;
         if let Ok(mut g) = state_for_progress.current_stage.write() {
             *g = None;
         }
@@ -456,6 +509,7 @@ async fn preview_handler(State(state): State<Arc<AppState>>, multipart: Multipar
 async fn audio_handler(
     State(state): State<Arc<AppState>>,
     AxumPath((job_id, kind)): AxumPath<(String, String)>,
+    req_headers: HeaderMap,
 ) -> Response {
     let path = {
         let Ok(guard) = state.jobs.read() else {
@@ -473,9 +527,50 @@ async fn audio_handler(
 
     match tokio::fs::read(&path).await {
         Ok(bytes) => {
+            let total = bytes.len();
+            let mime = guess_mime(&path);
+            if let Some(range_hdr) = req_headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+                if let Some(spec) = range_hdr.strip_prefix("bytes=") {
+                    let first = spec.split(',').next().unwrap_or("");
+                    let mut parts = first.splitn(2, '-');
+                    let start = parts
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .parse::<usize>()
+                        .unwrap_or(0);
+                    let end_str = parts.next().unwrap_or("").trim();
+                    let end = if end_str.is_empty() {
+                        total.saturating_sub(1)
+                    } else {
+                        end_str
+                            .parse::<usize>()
+                            .unwrap_or(total.saturating_sub(1))
+                            .min(total.saturating_sub(1))
+                    };
+                    if start <= end && start < total {
+                        let slice = bytes[start..=end].to_vec();
+                        let mut headers = HeaderMap::new();
+                        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+                        headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+                        if let Ok(cr) =
+                            HeaderValue::from_str(&format!("bytes {start}-{end}/{total}"))
+                        {
+                            headers.insert(header::CONTENT_RANGE, cr);
+                        }
+                        if let Ok(cl) = HeaderValue::from_str(&slice.len().to_string()) {
+                            headers.insert(header::CONTENT_LENGTH, cl);
+                        }
+                        return (StatusCode::PARTIAL_CONTENT, headers, slice).into_response();
+                    }
+                }
+            }
             let mut headers = HeaderMap::new();
-            headers.insert(header::CONTENT_TYPE, guess_mime(&path).parse().unwrap());
-            headers.insert(header::ACCEPT_RANGES, "bytes".parse().unwrap());
+            headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+            headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+            if let Ok(cl) = HeaderValue::from_str(&total.to_string()) {
+                headers.insert(header::CONTENT_LENGTH, cl);
+            }
             (StatusCode::OK, headers, bytes).into_response()
         }
         Err(_) => StatusCode::NOT_FOUND.into_response(),
@@ -510,13 +605,14 @@ async fn download_handler(
     }
 }
 
-pub fn build_router() -> std::io::Result<Router> {
+pub fn build_router(allowed_host: Option<String>) -> std::io::Result<Router> {
     let state = Arc::new(AppState {
         session_dir: TempDir::new()?,
         jobs: RwLock::new(HashMap::new()),
         job_order: RwLock::new(VecDeque::new()),
         next_id: AtomicU64::new(0),
         current_stage: RwLock::new(None),
+        allowed_host,
     });
 
     Ok(Router::new()
@@ -531,12 +627,23 @@ pub fn build_router() -> std::io::Result<Router> {
         .route("/api/audio/{job_id}/{kind}", get(audio_handler))
         .route("/api/download/{job_id}", get(download_handler))
         .layer(DefaultBodyLimit::max(512 * 1024 * 1024))
-        .layer(middleware::from_fn(security_middleware))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            security_middleware,
+        ))
         .with_state(state))
 }
 
 pub async fn serve(port: u16, open_browser: bool) -> std::io::Result<()> {
-    let app = build_router()?;
+    serve_with_host(port, open_browser, None).await
+}
+
+pub async fn serve_with_host(
+    port: u16,
+    open_browser: bool,
+    allowed_host: Option<String>,
+) -> std::io::Result<()> {
+    let app = build_router(allowed_host)?;
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let bound_port = listener.local_addr()?.port();
@@ -557,19 +664,24 @@ mod tests {
 
     #[test]
     fn test_host_validation_blocks_dns_rebinding() {
-        assert!(is_allowed_host("127.0.0.1:4747"));
-        assert!(is_allowed_host("localhost:4747"));
-        assert!(is_allowed_host("127.0.0.1"));
-        assert!(!is_allowed_host("evil.example.com"));
-        assert!(!is_allowed_host("127.0.0.1.evil.com:4747"));
+        assert!(is_allowed_host("127.0.0.1:4747", None));
+        assert!(is_allowed_host("localhost:4747", None));
+        assert!(is_allowed_host("127.0.0.1", None));
+        assert!(is_allowed_host("pbx.example.com", Some("pbx.example.com")));
+        assert!(!is_allowed_host("evil.example.com", None));
+        assert!(!is_allowed_host("127.0.0.1.evil.com:4747", None));
     }
 
     #[test]
     fn test_origin_validation_blocks_cross_site_csrf() {
-        assert!(is_allowed_origin("http://127.0.0.1:4747"));
-        assert!(is_allowed_origin("http://localhost:4747"));
-        assert!(!is_allowed_origin("https://evil.example.com"));
-        assert!(!is_allowed_origin("http://evil.com"));
-        assert!(!is_allowed_origin("null"));
+        assert!(is_allowed_origin("http://127.0.0.1:4747", None));
+        assert!(is_allowed_origin("http://localhost:4747", None));
+        assert!(is_allowed_origin(
+            "https://pbx.example.com",
+            Some("pbx.example.com")
+        ));
+        assert!(!is_allowed_origin("https://evil.example.com", None));
+        assert!(!is_allowed_origin("http://evil.com", None));
+        assert!(!is_allowed_origin("null", None));
     }
 }

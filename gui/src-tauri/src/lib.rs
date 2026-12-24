@@ -59,7 +59,8 @@ async fn probe_file(
     ffprobe_path: Option<String>,
 ) -> Result<AudioStats, String> {
     tokio::task::spawn_blocking(move || {
-        let ffprobe_exe = find_binary("ffprobe", ffprobe_path.as_deref()).map_err(|e| e.to_string())?;
+        let ffprobe_exe =
+            find_binary("ffprobe", ffprobe_path.as_deref()).map_err(|e| e.to_string())?;
         probe_audio(&ffprobe_exe, Path::new(&input_path)).map_err(|e| e.to_string())
     })
     .await
@@ -74,8 +75,8 @@ async fn expand_paths(
     let allowed = allowed.inner().clone();
     tokio::task::spawn_blocking(move || {
         const MEDIA_EXTS: &[&str] = &[
-            "mp3", "wav", "flac", "ogg", "m4a", "aac", "opus", "wma", "amr", "aiff", "mp4",
-            "mkv", "webm", "mov", "avi", "m4v",
+            "mp3", "wav", "flac", "ogg", "m4a", "aac", "opus", "wma", "amr", "aiff", "mp4", "mkv",
+            "webm", "mov", "avi", "m4v",
         ];
         let mut out = Vec::new();
         for raw in paths {
@@ -144,7 +145,10 @@ async fn pick_interruption_file() -> Result<Option<String>, String> {
     tokio::task::spawn_blocking(|| {
         rfd::FileDialog::new()
             .set_title("Select Custom Operator Interruption Audio Clip")
-            .add_filter("Audio", &["mp3", "wav", "flac", "ogg", "m4a", "aac", "opus"])
+            .add_filter(
+                "Audio",
+                &["mp3", "wav", "flac", "ogg", "m4a", "aac", "opus"],
+            )
             .add_filter("All Files", &["*"])
             .pick_file()
             .map(|p| p.display().to_string())
@@ -218,7 +222,7 @@ async fn preview_file(
         let in_path = PathBuf::from(&input_path);
         allowed.allow(&in_path);
         options.preserve_video = false;
-        options.loop_seconds = Some(options.loop_seconds.unwrap_or(5.0).min(8.0).max(2.0));
+        options.loop_seconds = Some(options.loop_seconds.unwrap_or(5.0).clamp(2.0, 8.0));
         options.loops = Some(1);
         let preset = options.resolve_preset().map_err(|e| e.to_string())?;
         let fmt = options.resolved_format().map_err(|e| e.to_string())?;
@@ -368,8 +372,10 @@ pub fn run() {
                 Ok(bytes) => {
                     let total = bytes.len();
                     let mime = guess_mime(&path);
-                    if let Some(range_hdr) =
-                        req.headers().get(header::RANGE).and_then(|v| v.to_str().ok())
+                    if let Some(range_hdr) = req
+                        .headers()
+                        .get(header::RANGE)
+                        .and_then(|v| v.to_str().ok())
                     {
                         if let Some(spec) = range_hdr.strip_prefix("bytes=") {
                             let first_range = spec.split(',').next().unwrap_or("");

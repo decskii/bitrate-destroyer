@@ -6,7 +6,7 @@
   --panel-bg: #c8c1b0;
   --panel-border: #8d8676;
   --ink: #23221f;
-  --ink-muted: #5a564c;
+  --ink-muted: #433f36;
   --lcd-bg: #9cb376;
   --lcd-bg-dark: #8ca366;
   --lcd-ink: #1a2912;
@@ -23,6 +23,11 @@
 
 * {
   box-sizing: border-box;
+}
+
+:focus-visible {
+  outline: 2.5px solid #2b6cb0;
+  outline-offset: 2px;
 }
 
 html, body {
@@ -322,7 +327,7 @@ body {
   border-radius: 4px;
   font-family: var(--mono);
   font-size: 10px;
-  color: #8f958a;
+  color: #b5bbb0;
 }
 .chain-node {
   display: inline-flex;
@@ -1121,7 +1126,7 @@ body {
 }
 .stat-label {
   font-size: 9.5px;
-  color: #9ba196;
+  color: #b8beb3;
   letter-spacing: 0.6px;
 }
 .stat-value {
