@@ -69,10 +69,10 @@ pub struct DegradationPreset {
 impl DegradationPreset {
     pub fn hold_queue() -> Self {
         Self {
-            id: "hold-queue".into(),
-            label: "Hold Queue 2006".into(),
+            id: "dvla-dwp".into(),
+            label: "DVLA / DWP Queue".into(),
             tagline: "You are currently caller number 47 in the queue.".into(),
-            description: "Authentic 2006 call-centre hold queue: 380-2950 Hz PSTN horn, 12:1 PBX AGC, mains hum & hiss, 6-bit crush, A-law -> 2-bit G.726 -> 4.75 kbps AMR-NB -> 8 kbps mono MP3.".into(),
+            description: "Authentic DVLA / DWP hold queue: 380-2950 Hz PSTN horn, 12:1 PBX AGC, mains hum & hiss, 6-bit crush, A-law -> 2-bit G.726 -> 4.75 kbps AMR-NB -> 8 kbps mono MP3.".into(),
             sample_rate: 8000,
             highpass_hz: 380,
             lowpass_hz: 2950,
@@ -1674,20 +1674,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_presets_have_no_government_references() {
+    fn test_all_presets_present_and_default_resolves() {
         let presets = all_presets();
         assert_eq!(presets.len(), 9);
-        for preset in presets {
-            let combined = format!(
-                "{} {} {} {}",
-                preset.id, preset.label, preset.tagline, preset.description
-            )
-            .to_lowercase();
-            assert!(!combined.contains("gov.uk"));
-            assert!(!combined.contains("dvla"));
-            assert!(!combined.contains("dwp"));
-            assert!(!combined.contains("hmrc"));
-        }
+        assert_eq!(presets[0].id, "dvla-dwp");
+        assert_eq!(presets[0].label, "DVLA / DWP Queue");
+        assert_eq!(get_preset("dvla-dwp").unwrap().id, "dvla-dwp");
+        assert_eq!(get_preset("hold-queue").unwrap().id, "dvla-dwp");
     }
 
     #[test]
@@ -1752,12 +1745,12 @@ mod tests {
         let out = resolve_output_path(Path::new("/tmp/song.flac"), None, &preset, "mp3", false);
         assert_eq!(
             out.file_name().unwrap().to_str().unwrap(),
-            "song_hold-queue_8kbps.mp3"
+            "song_dvla-dwp_8kbps.mp3"
         );
         let out_vid = resolve_output_path(Path::new("/tmp/meme.mp4"), None, &preset, "mp3", true);
         assert_eq!(
             out_vid.file_name().unwrap().to_str().unwrap(),
-            "meme_hold-queue_holdline.mp4"
+            "meme_dvla-dwp_holdline.mp4"
         );
     }
 }

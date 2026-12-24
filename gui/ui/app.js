@@ -51,7 +51,7 @@
 
   let settings = loadSettings();
   let presets = [];
-  let selectedPresetId = "hold-queue";
+  let selectedPresetId = "dvla-dwp";
   let signalBars = 5;
   let interruptionPath = null; // desktop path
   let interruptionFile = null; // web File object
@@ -1806,7 +1806,7 @@
     startLcdVizLoop();
 
     try {
-      const CORE_PRESET_IDS = ["hold-queue", "nuclear", "nokia-3310", "office-pbx"];
+      const CORE_PRESET_IDS = ["dvla-dwp", "nuclear", "nokia-3310", "office-pbx"];
       const all = await api.getPresets();
       presets = all.filter((p) => CORE_PRESET_IDS.includes(p.id));
       renderPresets();
