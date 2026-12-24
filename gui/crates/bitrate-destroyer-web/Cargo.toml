@@ -1,0 +1,15 @@
+[package]
+name = "bitrate-destroyer-web"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Local browser web GUI server for bitrate-destroyer."
+
+[dependencies]
+axum = { version = "0.8", features = ["multipart"] }
+bitrate-destroyer-core = { path = "../bitrate-destroyer-core" }
+open = "5"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "net"] }
