@@ -60,6 +60,7 @@
   let activeCallerId = null;
   let isProcessing = false;
   let cancelRequested = false;
+  let activeAbortController = null;
   let webStagePollInterval = null;
   let holdTimerInterval = null;
   let holdSeconds = 0;
@@ -231,7 +232,13 @@
         }
         form.append("options", JSON.stringify(options));
         const endpoint = isPreview ? "/api/preview" : "/api/destroy";
-        const r = await fetch(endpoint, { method: "POST", body: form });
+        activeAbortController = new AbortController();
+        const r = await fetch(endpoint, {
+          method: "POST",
+          body: form,
+          signal: activeAbortController.signal,
+        });
+        activeAbortController = null;
         if (!r.ok) {
           let errMsg = await r.text();
           try {
@@ -248,6 +255,17 @@
           destroyedUrl: `/api/audio/${data.job_id}/destroyed`,
           isPreview,
         };
+      }
+    },
+
+    async cancelProcessing() {
+      if (isTauri) {
+        return window.__TAURI__.core.invoke("cancel_processing").catch(() => {});
+      }
+      await fetch("/api/cancel", { method: "POST" }).catch(() => {});
+      if (activeAbortController) {
+        activeAbortController.abort();
+        activeAbortController = null;
       }
     },
 
@@ -814,6 +832,7 @@
     if (isProcessing) {
       cancelRequested = true;
       updateDestroyButtonLabel();
+      api.cancelProcessing();
       return;
     }
     if (callerQueue.length === 0) return;

@@ -5,13 +5,17 @@
 //! instant snippet previews, and stage-by-stage progress callbacks.
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
-use tempfile::TempDir;
+use tempfile::{NamedTempFile, TempDir};
 use thiserror::Error;
+
+const PRESETS_JSON: &str = include_str!("../../../../presets.json");
 
 pub const DEFAULT_STAGE_TIMEOUT_SEC: u64 = 600;
 const MAX_STDERR_BYTES: usize = 64 * 1024;
@@ -31,6 +35,8 @@ pub const VALID_AMR_RATES: &[&str] = &[
 pub enum DestroyerError {
     #[error("{0}")]
     Message(String),
+    #[error("Processing cancelled.")]
+    Cancelled,
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
     #[error("JSON parse error: {0}")]
@@ -72,343 +78,33 @@ pub struct DegradationPreset {
     pub extra_fx: Option<String>,
 }
 
-impl DegradationPreset {
-    pub fn hold_queue() -> Self {
-        Self {
-            id: "dvla-dwp".into(),
-            label: "DVLA / DWP Queue".into(),
-            tagline: "You are currently caller number 47 in the queue.".into(),
-            description: "Authentic DVLA / DWP hold queue: 380-2950 Hz PSTN horn, 12:1 PBX AGC, mains hum & hiss, 6-bit crush, A-law -> 2-bit G.726 -> 4.75 kbps AMR-NB -> 8 kbps mono MP3.".into(),
-            sample_rate: 8000,
-            highpass_hz: 380,
-            lowpass_hz: 2950,
-            peak1_hz: 1200,
-            peak1_q: 1.1,
-            peak1_gain_db: 7.5,
-            peak2_hz: 2150,
-            peak2_q: 1.4,
-            peak2_gain_db: 5.0,
-            agc_threshold_db: -26.0,
-            agc_ratio: 12.0,
-            agc_attack_ms: 2.0,
-            agc_release_ms: 50.0,
-            agc_makeup_db: 1.5,
-            hiss_amplitude: 0.005,
-            hum_freq_hz: 150,
-            hum_amplitude: 0.0025,
-            overdrive_db: 6.0,
-            crush_bits: 6,
-            use_alaw: true,
-            g726_bits: 2,
-            use_gsm: false,
-            amr_bitrate: "4.75k".into(),
-            mp3_bitrate: "8k".into(),
-            extra_fx: None,
-        }
-    }
+#[derive(Debug, Deserialize)]
+struct PresetCatalog {
+    #[serde(default)]
+    aliases: HashMap<String, String>,
+    presets: Vec<DegradationPreset>,
+}
 
-    pub fn nuclear() -> Self {
-        Self {
-            id: "nuclear".into(),
-            label: "Nuclear".into(),
-            tagline: "Your call will be answered in approx. 4 hours.".into(),
-            description: "Maximum intelligible misery: narrow 420-2650 Hz horn, +9.0 dB hot clip, 5-bit crush, A-law -> 2-bit G.726 -> GSM 06.10 -> 4.75k AMR-NB -> 8 kbps MP3.".into(),
-            sample_rate: 8000,
-            highpass_hz: 420,
-            lowpass_hz: 2650,
-            peak1_hz: 1250,
-            peak1_q: 1.0,
-            peak1_gain_db: 9.0,
-            peak2_hz: 2050,
-            peak2_q: 1.2,
-            peak2_gain_db: 6.0,
-            agc_threshold_db: -28.0,
-            agc_ratio: 16.0,
-            agc_attack_ms: 1.5,
-            agc_release_ms: 40.0,
-            agc_makeup_db: 2.0,
-            hiss_amplitude: 0.007,
-            hum_freq_hz: 150,
-            hum_amplitude: 0.004,
-            overdrive_db: 9.0,
-            crush_bits: 5,
-            use_alaw: true,
-            g726_bits: 2,
-            use_gsm: true,
-            amr_bitrate: "4.75k".into(),
-            mp3_bitrate: "8k".into(),
-            extra_fx: None,
-        }
-    }
-
-    pub fn nokia_3310() -> Self {
-        Self {
-            id: "nokia-3310".into(),
-            label: "Nokia 3310".into(),
-            tagline: "Blasted on speakerphone at the back of the bus.".into(),
-            description: "2000s Nokia 3310 speakerphone on hold: 350-3200 Hz bandpass, 10:1 AGC, A-law -> 13 kbps GSM 06.10 Full Rate -> 16 kbps mono MP3.".into(),
-            sample_rate: 8000,
-            highpass_hz: 350,
-            lowpass_hz: 3200,
-            peak1_hz: 1150,
-            peak1_q: 1.3,
-            peak1_gain_db: 6.0,
-            peak2_hz: 2150,
-            peak2_q: 1.5,
-            peak2_gain_db: 4.5,
-            agc_threshold_db: -24.0,
-            agc_ratio: 10.0,
-            agc_attack_ms: 3.0,
-            agc_release_ms: 60.0,
-            agc_makeup_db: 1.0,
-            hiss_amplitude: 0.004,
-            hum_freq_hz: 150,
-            hum_amplitude: 0.0,
-            overdrive_db: 4.5,
-            crush_bits: 7,
-            use_alaw: true,
-            g726_bits: 0,
-            use_gsm: true,
-            amr_bitrate: "none".into(),
-            mp3_bitrate: "16k".into(),
-            extra_fx: None,
-        }
-    }
-
-    pub fn office_pbx() -> Self {
-        Self {
-            id: "office-pbx".into(),
-            label: "Office PBX".into(),
-            tagline: "Please hold while I put you through to Brenda.".into(),
-            description: "Office PBX Music-on-Hold trunk: 300-3400 Hz ITU-T passband, A-law -> 3-bit G.726 ADPCM (24 kbps) -> 24 kbps mono MP3.".into(),
-            sample_rate: 8000,
-            highpass_hz: 300,
-            lowpass_hz: 3400,
-            peak1_hz: 1100,
-            peak1_q: 1.4,
-            peak1_gain_db: 4.0,
-            peak2_hz: 2200,
-            peak2_q: 1.6,
-            peak2_gain_db: 3.0,
-            agc_threshold_db: -20.0,
-            agc_ratio: 6.0,
-            agc_attack_ms: 5.0,
-            agc_release_ms: 80.0,
-            agc_makeup_db: 0.5,
-            hiss_amplitude: 0.002,
-            hum_freq_hz: 150,
-            hum_amplitude: 0.0,
-            overdrive_db: 2.5,
-            crush_bits: 8,
-            use_alaw: true,
-            g726_bits: 3,
-            use_gsm: false,
-            amr_bitrate: "none".into(),
-            mp3_bitrate: "24k".into(),
-            extra_fx: None,
-        }
-    }
-
-    pub fn drive_thru() -> Self {
-        Self {
-            id: "drive-thru".into(),
-            label: "Drive-Thru".into(),
-            tagline: "Pull forward to the second window, please.".into(),
-            description: "Outdoor menu-board intercom: boxy 480-2450 Hz horn, short slapback booth echo, +10 dB clip, A-law -> 2-bit G.726 -> 5.9k AMR-NB -> 16k MP3.".into(),
-            sample_rate: 8000,
-            highpass_hz: 480,
-            lowpass_hz: 2450,
-            peak1_hz: 1450,
-            peak1_q: 1.0,
-            peak1_gain_db: 9.5,
-            peak2_hz: 2100,
-            peak2_q: 1.3,
-            peak2_gain_db: 5.5,
-            agc_threshold_db: -27.0,
-            agc_ratio: 14.0,
-            agc_attack_ms: 1.5,
-            agc_release_ms: 45.0,
-            agc_makeup_db: 2.0,
-            hiss_amplitude: 0.008,
-            hum_freq_hz: 120,
-            hum_amplitude: 0.003,
-            overdrive_db: 10.0,
-            crush_bits: 6,
-            use_alaw: true,
-            g726_bits: 2,
-            use_gsm: false,
-            amr_bitrate: "5.9k".into(),
-            mp3_bitrate: "16k".into(),
-            extra_fx: Some("aecho=0.8:0.5:28:0.35".into()),
-        }
-    }
-
-    pub fn gaming_headset() -> Self {
-        Self {
-            id: "gaming-headset".into(),
-            label: "2007 Headset".into(),
-            tagline: "Lobby mic hot, desk fan aimed right at the capsule.".into(),
-            description: "2007 console lobby mic: boomy 520 Hz proximity bump, brittle 2.3 kHz peak, +11 dB overdrive, heavy noise floor, GSM 06.10 -> 16k MP3.".into(),
-            sample_rate: 8000,
-            highpass_hz: 260,
-            lowpass_hz: 3100,
-            peak1_hz: 520,
-            peak1_q: 1.1,
-            peak1_gain_db: 7.0,
-            peak2_hz: 2300,
-            peak2_q: 1.3,
-            peak2_gain_db: 6.5,
-            agc_threshold_db: -25.0,
-            agc_ratio: 14.0,
-            agc_attack_ms: 2.0,
-            agc_release_ms: 40.0,
-            agc_makeup_db: 2.0,
-            hiss_amplitude: 0.009,
-            hum_freq_hz: 150,
-            hum_amplitude: 0.002,
-            overdrive_db: 11.0,
-            crush_bits: 6,
-            use_alaw: true,
-            g726_bits: 0,
-            use_gsm: true,
-            amr_bitrate: "none".into(),
-            mp3_bitrate: "16k".into(),
-            extra_fx: None,
-        }
-    }
-
-    pub fn airport_pa() -> Self {
-        Self {
-            id: "airport-pa".into(),
-            label: "Airport PA".into(),
-            tagline: "Final boarding call for Gate 47B.".into(),
-            description: "Cavernous terminal ceiling speakers: 400-2800 Hz megaphone horn + multi-tap concourse echo -> A-law -> 3-bit G.726 -> 24k MP3.".into(),
-            sample_rate: 8000,
-            highpass_hz: 400,
-            lowpass_hz: 2800,
-            peak1_hz: 1350,
-            peak1_q: 1.0,
-            peak1_gain_db: 8.5,
-            peak2_hz: 2250,
-            peak2_q: 1.4,
-            peak2_gain_db: 4.5,
-            agc_threshold_db: -22.0,
-            agc_ratio: 8.0,
-            agc_attack_ms: 4.0,
-            agc_release_ms: 90.0,
-            agc_makeup_db: 1.0,
-            hiss_amplitude: 0.003,
-            hum_freq_hz: 150,
-            hum_amplitude: 0.001,
-            overdrive_db: 4.5,
-            crush_bits: 7,
-            use_alaw: true,
-            g726_bits: 3,
-            use_gsm: false,
-            amr_bitrate: "none".into(),
-            mp3_bitrate: "24k".into(),
-            extra_fx: Some("aecho=0.8:0.65:140|290|470:0.42|0.28|0.16".into()),
-        }
-    }
-
-    pub fn car_bluetooth() -> Self {
-        Self {
-            id: "car-bluetooth".into(),
-            label: "Car Bluetooth".into(),
-            tagline: "Hands-free HFP 8 kHz with complimentary road drone.".into(),
-            description: "Narrowband Hands-Free Profile: 320-3150 Hz band, 110 Hz cabin rumble, 10:1 AGC, A-law -> 2-bit G.726 -> 7.4k AMR-NB -> 16k MP3.".into(),
-            sample_rate: 8000,
-            highpass_hz: 320,
-            lowpass_hz: 3150,
-            peak1_hz: 1100,
-            peak1_q: 1.3,
-            peak1_gain_db: 5.0,
-            peak2_hz: 2350,
-            peak2_q: 1.5,
-            peak2_gain_db: 4.0,
-            agc_threshold_db: -24.0,
-            agc_ratio: 10.0,
-            agc_attack_ms: 2.5,
-            agc_release_ms: 55.0,
-            agc_makeup_db: 1.5,
-            hiss_amplitude: 0.005,
-            hum_freq_hz: 110,
-            hum_amplitude: 0.008,
-            overdrive_db: 5.0,
-            crush_bits: 7,
-            use_alaw: true,
-            g726_bits: 2,
-            use_gsm: false,
-            amr_bitrate: "7.4k".into(),
-            mp3_bitrate: "16k".into(),
-            extra_fx: None,
-        }
-    }
-
-    pub fn answering_machine() -> Self {
-        Self {
-            id: "answering-machine".into(),
-            label: "1994 Tape".into(),
-            tagline: "Leave a message after the microcassette wobble.".into(),
-            description: "Microcassette answering machine: tape wow & flutter pitch wobble, warm 280-2900 Hz rolloff, tape hiss, A-law -> 24k MP3.".into(),
-            sample_rate: 8000,
-            highpass_hz: 280,
-            lowpass_hz: 2900,
-            peak1_hz: 950,
-            peak1_q: 1.2,
-            peak1_gain_db: 4.5,
-            peak2_hz: 1950,
-            peak2_q: 1.5,
-            peak2_gain_db: 3.0,
-            agc_threshold_db: -21.0,
-            agc_ratio: 7.0,
-            agc_attack_ms: 5.0,
-            agc_release_ms: 85.0,
-            agc_makeup_db: 1.0,
-            hiss_amplitude: 0.009,
-            hum_freq_hz: 150,
-            hum_amplitude: 0.003,
-            overdrive_db: 4.0,
-            crush_bits: 7,
-            use_alaw: true,
-            g726_bits: 0,
-            use_gsm: false,
-            amr_bitrate: "none".into(),
-            mp3_bitrate: "24k".into(),
-            extra_fx: Some("vibrato=f=3.2:d=0.18".into()),
-        }
-    }
+fn preset_catalog() -> &'static PresetCatalog {
+    static CATALOG: OnceLock<PresetCatalog> = OnceLock::new();
+    CATALOG.get_or_init(|| {
+        serde_json::from_str(PRESETS_JSON).expect("embedded presets.json must be valid JSON")
+    })
 }
 
 pub fn all_presets() -> Vec<DegradationPreset> {
-    vec![
-        DegradationPreset::hold_queue(),
-        DegradationPreset::nuclear(),
-        DegradationPreset::nokia_3310(),
-        DegradationPreset::office_pbx(),
-        DegradationPreset::drive_thru(),
-        DegradationPreset::gaming_headset(),
-        DegradationPreset::airport_pa(),
-        DegradationPreset::car_bluetooth(),
-        DegradationPreset::answering_machine(),
-    ]
+    preset_catalog().presets.clone()
 }
 
 pub fn get_preset(id: &str) -> Result<DegradationPreset> {
-    match id {
-        "hold-queue" | "dvla-dwp" => Ok(DegradationPreset::hold_queue()),
-        "nuclear" => Ok(DegradationPreset::nuclear()),
-        "nokia-3310" => Ok(DegradationPreset::nokia_3310()),
-        "office-pbx" => Ok(DegradationPreset::office_pbx()),
-        "drive-thru" => Ok(DegradationPreset::drive_thru()),
-        "gaming-headset" => Ok(DegradationPreset::gaming_headset()),
-        "airport-pa" => Ok(DegradationPreset::airport_pa()),
-        "car-bluetooth" => Ok(DegradationPreset::car_bluetooth()),
-        "answering-machine" => Ok(DegradationPreset::answering_machine()),
-        other => Err(DestroyerError::Message(format!(
-            "Unknown preset '{other}'."
-        ))),
-    }
+    let catalog = preset_catalog();
+    let canonical = catalog.aliases.get(id).map(String::as_str).unwrap_or(id);
+    catalog
+        .presets
+        .iter()
+        .find(|p| p.id == canonical)
+        .cloned()
+        .ok_or_else(|| DestroyerError::Message(format!("Unknown preset '{id}'.")))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -1616,11 +1312,28 @@ pub fn destroy_audio_file_with_progress<F>(
     input_path: &Path,
     output_path: &Path,
     options: &DestroyOptions,
+    on_stage: F,
+) -> Result<DestroyResult>
+where
+    F: FnMut(StageProgress),
+{
+    destroy_audio_file_with_control(input_path, output_path, options, None, on_stage)
+}
+
+pub fn destroy_audio_file_with_control<F>(
+    input_path: &Path,
+    output_path: &Path,
+    options: &DestroyOptions,
+    cancel: Option<&AtomicBool>,
     mut on_stage: F,
 ) -> Result<DestroyResult>
 where
     F: FnMut(StageProgress),
 {
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err(DestroyerError::Cancelled);
+    }
+
     if !input_path.is_file() {
         return Err(DestroyerError::Message(format!(
             "Input file does not exist: '{}'",
@@ -1628,21 +1341,36 @@ where
         )));
     }
 
+    options.validate()?;
     let preset = options.resolve_preset()?;
     let ffmpeg_exe = find_binary("ffmpeg", options.ffmpeg_path.as_deref())?;
     let ffprobe_exe = find_binary("ffprobe", options.ffprobe_path.as_deref())?;
     let encoders = get_available_encoders(&ffmpeg_exe)?;
     let in_stats = probe_audio(&ffprobe_exe, input_path)?;
 
-    if let Some(parent) = output_path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
+    let out_parent = output_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(out_parent)?;
+
+    // Transaction-style output: encode into a temp file in the destination directory,
+    // verify with ffprobe, then atomically rename into output_path.
+    let ext = output_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("tmp");
+    let staged_out = tempfile::Builder::new()
+        .prefix(".holdline_tmp_")
+        .suffix(&format!(".{ext}"))
+        .tempfile_in(out_parent)?;
+    let staged_path = staged_out.path().to_path_buf();
 
     let tmp = TempDir::new()?;
     let (stages, warnings, preserved_video) = plan_pipeline_stages(
         &ffmpeg_exe,
         input_path,
-        output_path,
+        &staged_path,
         tmp.path(),
         &preset,
         &encoders,
@@ -1661,6 +1389,10 @@ where
     );
 
     for (idx, stage) in stages.iter().enumerate() {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(DestroyerError::Cancelled);
+        }
+
         on_stage(StageProgress {
             stage_index: idx + 1,
             total_stages,
@@ -1697,6 +1429,14 @@ where
 
         let started = Instant::now();
         let status = loop {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(h) = stderr_handle {
+                    let _ = h.join();
+                }
+                return Err(DestroyerError::Cancelled);
+            }
             if let Some(st) = child.try_wait()? {
                 break st;
             }
@@ -1732,7 +1472,10 @@ where
         }
     }
 
-    let out_stats = probe_audio(&ffprobe_exe, output_path)?;
+    // Verify the staged temp output before committing it to output_path.
+    let out_stats = probe_audio(&ffprobe_exe, &staged_path)?;
+    commit_staged_file(staged_out, output_path)?;
+
     let output_format = if preserved_video {
         "mp4".to_string()
     } else {
@@ -1754,6 +1497,13 @@ where
     })
 }
 
+fn commit_staged_file(staged: NamedTempFile, dest: &Path) -> Result<()> {
+    staged
+        .persist(dest)
+        .map_err(|e| DestroyerError::Io(e.error))?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1770,7 +1520,7 @@ mod tests {
 
     #[test]
     fn test_pstn_filtergraph_with_tunnel_mode_and_extra_fx() {
-        let preset = DegradationPreset::drive_thru();
+        let preset = get_preset("drive-thru").unwrap();
         let fg = build_pstn_filtergraph(
             &preset,
             30.0,
@@ -1826,7 +1576,7 @@ mod tests {
 
     #[test]
     fn test_resolve_output_path() {
-        let preset = DegradationPreset::hold_queue();
+        let preset = get_preset("dvla-dwp").unwrap();
         let out = resolve_output_path(Path::new("/tmp/song.flac"), None, &preset, "mp3", false);
         assert_eq!(
             out.file_name().unwrap().to_str().unwrap(),
@@ -1878,5 +1628,43 @@ mod tests {
             ..Default::default()
         };
         assert!(ok_opts.validate().is_ok());
+    }
+
+    #[test]
+    fn test_cancel_flag_aborts_immediately_and_writes_no_output() {
+        let tmp = TempDir::new().unwrap();
+        let input = tmp.path().join("in.wav");
+        let output = tmp.path().join("out.mp3");
+        std::fs::write(&input, b"not-even-read").unwrap();
+        let cancel = AtomicBool::new(true);
+        let opts = DestroyOptions {
+            preset: "dvla-dwp".into(),
+            ..Default::default()
+        };
+        let err = destroy_audio_file_with_control(&input, &output, &opts, Some(&cancel), |_| {})
+            .unwrap_err();
+        assert!(matches!(err, DestroyerError::Cancelled));
+        assert!(!output.exists());
+    }
+
+    #[test]
+    fn test_corrupt_media_and_missing_input_leave_no_output() {
+        let tmp = TempDir::new().unwrap();
+        let output = tmp.path().join("out.mp3");
+        let opts = DestroyOptions {
+            preset: "dvla-dwp".into(),
+            ..Default::default()
+        };
+
+        let missing = tmp.path().join("does_not_exist.wav");
+        assert!(destroy_audio_file(&missing, &output, &opts).is_err());
+        assert!(!output.exists());
+
+        if find_binary("ffmpeg", None).is_ok() && find_binary("ffprobe", None).is_ok() {
+            let corrupt = tmp.path().join("corrupt.mp3");
+            std::fs::write(&corrupt, b"corrupt garbage bytes not valid audio").unwrap();
+            assert!(destroy_audio_file(&corrupt, &output, &opts).is_err());
+            assert!(!output.exists());
+        }
     }
 }

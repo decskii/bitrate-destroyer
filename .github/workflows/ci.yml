@@ -30,6 +30,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends ffmpeg
+          ffmpeg -hide_banner -encoders | grep -i amrnb || echo "note: libopencore_amrnb absent; fallback tests cover AMR path"
 
       - name: Run unit tests
         run: python -m unittest discover -s tests -v
@@ -81,3 +82,21 @@ jobs:
 
       - name: Run RustSec cargo-audit
         run: cargo audit --file gui/Cargo.lock
+
+      - name: Verify GitHub Actions are SHA-pinned
+        run: |
+          python3 -c '
+          import pathlib, re, sys
+          bad = []
+          for p in pathlib.Path(".github/workflows").glob("*.y*ml"):
+              for lineno, line in enumerate(p.read_text(encoding="utf-8").splitlines(), 1):
+                  m = re.search(r"^\s*-?\s*uses:\s*(\S+)", line)
+                  if m:
+                      ref = m.group(1)
+                      if not re.fullmatch(r"[^@]+@[0-9a-f]{40}", ref):
+                          bad.append(f"{p}:{lineno}: {ref}")
+          if bad:
+              print("Unpinned GitHub Actions found:\n" + "\n".join(bad), file=sys.stderr)
+              sys.exit(1)
+          print("All workflow actions are SHA-pinned.")
+          '
