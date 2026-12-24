@@ -168,10 +168,7 @@
           ffprobePath: settings.ffprobePath || null,
         });
       }
-      const params = new URLSearchParams();
-      if (settings.ffmpegPath) params.set("ffmpeg_path", settings.ffmpegPath);
-      if (settings.ffprobePath) params.set("ffprobe_path", settings.ffprobePath);
-      const r = await fetch(`/api/health?${params.toString()}`);
+      const r = await fetch("/api/health");
       if (!r.ok) throw new Error(await r.text());
       return r.json();
     },
@@ -237,13 +234,17 @@
         activeWebJobId = clientJobId;
         const endpoint = isPreview ? "/api/preview" : "/api/destroy";
         activeAbortController = new AbortController();
-        const r = await fetch(endpoint, {
-          method: "POST",
-          body: form,
-          signal: activeAbortController.signal,
-        });
-        activeAbortController = null;
-        activeWebJobId = null;
+        let r;
+        try {
+          r = await fetch(endpoint, {
+            method: "POST",
+            body: form,
+            signal: activeAbortController.signal,
+          });
+        } finally {
+          activeAbortController = null;
+          activeWebJobId = null;
+        }
         if (!r.ok) {
           let errMsg = await r.text();
           try {
@@ -598,7 +599,7 @@
       btn.classList.add("cancel-mode");
       top.textContent = cancelRequested ? "⏳ CANCELLING…" : "✕ CANCEL QUEUE";
       sub.textContent = cancelRequested
-        ? "Finishing current stage before stopping"
+        ? "Stopping active FFmpeg process…"
         : "Stop remaining callers in queue";
       return;
     }

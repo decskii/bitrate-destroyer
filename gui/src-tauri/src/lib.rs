@@ -51,12 +51,19 @@ impl PreviewStore {
 }
 
 #[derive(Clone, Default)]
-struct AllowedPaths(Arc<RwLock<HashSet<PathBuf>>>);
+struct AllowedPaths {
+    files: Arc<RwLock<HashSet<PathBuf>>>,
+    dirs: Arc<RwLock<HashSet<PathBuf>>>,
+}
 
 impl AllowedPaths {
     fn allow(&self, path: &Path) {
         let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        if let Ok(mut guard) = self.0.write() {
+        if canon.is_dir() {
+            if let Ok(mut guard) = self.dirs.write() {
+                guard.insert(canon);
+            }
+        } else if let Ok(mut guard) = self.files.write() {
             guard.insert(canon);
         }
     }
@@ -65,16 +72,22 @@ impl AllowedPaths {
         let Ok(canon) = std::fs::canonicalize(path) else {
             return false;
         };
-        self.0
+        self.files
             .read()
-            .map(|guard| {
-                guard.contains(&canon)
-                    || canon
-                        .parent()
-                        .map(|parent| guard.contains(parent))
-                        .unwrap_or(false)
-            })
+            .map(|guard| guard.contains(&canon))
             .unwrap_or(false)
+    }
+
+    fn is_allowed_dir(&self, path: &Path) -> bool {
+        let Ok(canon) = std::fs::canonicalize(path) else {
+            return false;
+        };
+        canon.is_dir()
+            && self
+                .dirs
+                .read()
+                .map(|guard| guard.contains(&canon))
+                .unwrap_or(false)
     }
 }
 
@@ -129,13 +142,12 @@ async fn expand_paths(
         let mut out = Vec::new();
         for raw in paths {
             let p = PathBuf::from(&raw);
-            // Only expand paths previously authorized by native OS drag-drop or file dialog.
-            if !allowed.is_allowed(&p) {
-                continue;
-            }
+            // Only expand files/directories previously authorized by native OS drag-drop or file dialog.
             if p.is_file() {
-                out.push(p.display().to_string());
-            } else if p.is_dir() {
+                if allowed.is_allowed(&p) {
+                    out.push(p.display().to_string());
+                }
+            } else if p.is_dir() && allowed.is_allowed_dir(&p) {
                 if let Ok(entries) = std::fs::read_dir(&p) {
                     let mut dir_files: Vec<PathBuf> = entries
                         .flatten()
@@ -484,33 +496,47 @@ fn handle_pbx_request(
             if let Some(range_hdr) = range_hdr {
                 if let Some(spec) = range_hdr.strip_prefix("bytes=") {
                     let first_range = spec.split(',').next().unwrap_or("");
-                    let mut parts = first_range.splitn(2, '-');
-                    let start_str = parts.next().unwrap_or("").trim();
-                    let end_str = parts.next().unwrap_or("").trim();
-                    let start = start_str.parse::<usize>().unwrap_or(0);
-                    let end = if end_str.is_empty() {
-                        total.saturating_sub(1)
-                    } else {
-                        end_str
-                            .parse::<usize>()
-                            .unwrap_or(total.saturating_sub(1))
-                            .min(total.saturating_sub(1))
-                    };
-                    if start <= end && start < total {
-                        let slice = bytes[start..=end].to_vec();
-                        return Response::builder()
-                            .status(StatusCode::PARTIAL_CONTENT)
-                            .header(header::CONTENT_TYPE, mime)
-                            .header(header::ACCEPT_RANGES, "bytes")
-                            .header(
-                                header::CONTENT_RANGE,
-                                format!("bytes {start}-{end}/{total}"),
-                            )
-                            .header(header::CONTENT_LENGTH, slice.len().to_string())
-                            .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
-                            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, tauri_origin)
-                            .body(slice)
-                            .unwrap();
+                    if let Some((start_raw, end_raw)) = first_range.split_once('-') {
+                        let start_str = start_raw.trim();
+                        let end_str = end_raw.trim();
+                        let (start_opt, end_opt) = if start_str.is_empty() {
+                            match end_str.parse::<usize>().ok().filter(|&n| n > 0) {
+                                Some(suffix) => (
+                                    Some(total.saturating_sub(suffix)),
+                                    Some(total.saturating_sub(1)),
+                                ),
+                                None => (None, None),
+                            }
+                        } else {
+                            let s = start_str.parse::<usize>().ok();
+                            let e = if end_str.is_empty() {
+                                Some(total.saturating_sub(1))
+                            } else {
+                                end_str
+                                    .parse::<usize>()
+                                    .ok()
+                                    .map(|e| e.min(total.saturating_sub(1)))
+                            };
+                            (s, e)
+                        };
+                        if let (Some(start), Some(end)) = (start_opt, end_opt) {
+                            if start <= end && start < total {
+                                let slice = bytes[start..=end].to_vec();
+                                return Response::builder()
+                                    .status(StatusCode::PARTIAL_CONTENT)
+                                    .header(header::CONTENT_TYPE, mime)
+                                    .header(header::ACCEPT_RANGES, "bytes")
+                                    .header(
+                                        header::CONTENT_RANGE,
+                                        format!("bytes {start}-{end}/{total}"),
+                                    )
+                                    .header(header::CONTENT_LENGTH, slice.len().to_string())
+                                    .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+                                    .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, tauri_origin)
+                                    .body(slice)
+                                    .unwrap();
+                            }
+                        }
                     }
                 }
             }
@@ -601,12 +627,20 @@ mod tests {
         assert!(allowed.is_allowed(&file));
         assert!(!allowed.is_allowed(&secret));
 
-        // Dropping a directory authorizes children inside it (for expand_paths / drag-drop)
+        // Dropping a directory authorizes ONLY directory expansion, NOT arbitrary sibling files.
         let dir_drop = TempDir::new().unwrap();
         let child = dir_drop.path().join("track.wav");
+        let secret_sibling = dir_drop.path().join("secrets.txt");
         std::fs::write(&child, b"wav").unwrap();
+        std::fs::write(&secret_sibling, b"top-secret").unwrap();
         allowed.allow(dir_drop.path());
+        assert!(allowed.is_allowed_dir(dir_drop.path()));
+        assert!(!allowed.is_allowed(&secret_sibling));
+        assert!(!allowed.is_allowed(&child));
+        // Only once expand_paths explicitly allows a media child does it gain file access.
+        allowed.allow(&child);
         assert!(allowed.is_allowed(&child));
+        assert!(!allowed.is_allowed(&secret_sibling));
     }
 
     #[test]

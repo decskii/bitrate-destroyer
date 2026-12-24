@@ -498,7 +498,14 @@ pub fn probe_audio(ffprobe_bin: &Path, path: &Path) -> Result<AudioStats> {
         .unwrap_or(0)
     };
 
-    let duration_sec = parse_f64(fmt.and_then(|f| f.get("duration")));
+    let duration_sec = {
+        let raw = parse_f64(fmt.and_then(|f| f.get("duration")));
+        if raw.is_finite() && raw > 0.0 {
+            raw
+        } else {
+            0.0
+        }
+    };
     let file_size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     let size_bytes = {
         let probed = parse_u64(fmt.and_then(|f| f.get("size")));
@@ -583,7 +590,7 @@ pub fn build_pstn_filtergraph(
             input_chain.push(format!("aformat=channel_layouts=mono:sample_rates={sr}"));
             input_chain.push(format!("atrim=start={start_sec:.3}:duration={ls:.3}"));
             input_chain.push("asetpts=PTS-STARTPTS".into());
-            let loop_samples = (ls * f64::from(sr)).round() as u64;
+            let loop_samples = ((ls * f64::from(sr)).round() as u64).max(1);
             input_chain.push(format!("aloop=loop={}:size={loop_samples}", loops - 1));
         } else {
             input_chain.push(format!("atrim=start={start_sec:.3}:duration={ls:.3}"));
@@ -718,7 +725,7 @@ pub fn build_bitrate_only_filtergraph(
         input_chain.push(format!("atrim=start={start_sec:.3}:duration={ls:.3}"));
         input_chain.push("asetpts=PTS-STARTPTS".into());
         if loops > 1 {
-            let loop_samples = (ls * f64::from(sample_rate)).round() as u64;
+            let loop_samples = ((ls * f64::from(sample_rate)).round() as u64).max(1);
             input_chain.push(format!("aloop=loop={}:size={loop_samples}", loops - 1));
         }
     } else if start_sec > 0.0 {
