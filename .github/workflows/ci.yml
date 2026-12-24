@@ -5,6 +5,8 @@ on:
     branches: [main, feat/rust-gui]
   pull_request:
     branches: [main]
+  schedule:
+    - cron: "0 6 * * 1" # Weekly RustSec & test sweep
 
 permissions:
   contents: read
@@ -17,10 +19,10 @@ jobs:
         python-version: ["3.11", "3.12", "3.13"]
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
 
@@ -35,7 +37,7 @@ jobs:
   rust-core-and-web:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install FFmpeg
         run: |
@@ -50,3 +52,14 @@ jobs:
 
       - name: Run Rust unit tests (--locked)
         run: cargo test --locked --manifest-path gui/Cargo.toml -p bitrate-destroyer-core -p bitrate-destroyer-web
+
+  security-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: RustSec cargo-audit check
+        uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2.0.0
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          working-directory: gui
