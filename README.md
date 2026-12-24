@@ -61,6 +61,27 @@ pip install .
 bitrate-destroyer song.flac -o hold_queue.mp3
 ```
 
+## Desktop & Web GUI (`HOLD-LINE 2006`)
+
+Prefer drag-and-drop over the terminal? The [`gui/`](gui/README.md) folder ships a standalone **Rust + Tauri v2** 2006 PBX switchboard (with an optional `--web` local browser mode) that runs completely locally on your device using your system FFmpeg — zero cloud uploads, zero Python required at runtime.
+
+![HOLD-LINE 2006 — Bitrate Destroyer PBX](assets/gui.png)
+
+- **Drag & Drop Caller Queue**: Single track or multi-file batch with per-caller selection, removal, and waveform region trimming.
+- **Instant ⚡ 5s Preview & A/B Line Monitor**: Flip live between Clean Original and Destroyed Hold Line while watching the dot-matrix LCD spectrum collapse.
+- **Extras**: Keep-Video MP4 mode, Cellular Signal Strength ("Tunnel Mode"), periodic Hold Chimes, custom Operator Interruption clips, optional Engineer/Torture Rack (Settings), DTMF keypad SFX, and shareable thermal **Destruction Receipts**.
+
+```bash
+# Native desktop window (requires Rust toolchain + FFmpeg on PATH)
+cd gui
+cargo run -p bitrate-destroyer-gui
+
+# Or launch the local browser console on http://127.0.0.1:4747
+cargo run -p bitrate-destroyer-gui -- --web
+```
+
+See [`gui/README.md`](gui/README.md) for release builds (`SHA256SUMS.txt`), security headers, and TLS/Cloudflare Tunnel notes.
+
 ## Presets
 
 | Preset | Default MP3 | Vibe | Chain |
