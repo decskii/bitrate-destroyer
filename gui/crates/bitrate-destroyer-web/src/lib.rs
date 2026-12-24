@@ -105,23 +105,28 @@ struct WebDestroyResponse {
     result: DestroyResult,
 }
 
+fn extract_hostname(authority: &str) -> &str {
+    let trimmed = authority.trim();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        if let Some(end) = rest.find(']') {
+            return &trimmed[..=end + 1];
+        }
+        return "";
+    }
+    trimmed.split(':').next().unwrap_or("").trim()
+}
+
 pub fn is_allowed_host(host: &str, extra_host: Option<&str>) -> bool {
-    let bare = host
-        .split(':')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
+    let trimmed = host.trim();
+    if trimmed.contains('/') || trimmed.contains('@') || trimmed.contains(' ') {
+        return false;
+    }
+    let bare = extract_hostname(trimmed).to_ascii_lowercase();
     if matches!(bare.as_str(), "127.0.0.1" | "localhost" | "[::1]") {
         return true;
     }
     if let Some(extra) = extra_host {
-        let extra_bare = extra
-            .split(':')
-            .next()
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase();
+        let extra_bare = extract_hostname(extra).to_ascii_lowercase();
         if !extra_bare.is_empty() && bare == extra_bare {
             return true;
         }
@@ -464,14 +469,35 @@ async fn handle_process(
     let mut cancel_key: Option<String> = None;
     let mut options = DestroyOptions::default();
 
-    while let Ok(Some(mut field)) = multipart.next_field().await {
+    loop {
+        let next = match multipart.next_field().await {
+            Ok(Some(f)) => f,
+            Ok(None) => break,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&job_dir);
+                let msg = e.to_string();
+                let status = if msg.to_ascii_lowercase().contains("length limit") {
+                    StatusCode::PAYLOAD_TOO_LARGE
+                } else {
+                    StatusCode::BAD_REQUEST
+                };
+                return (
+                    status,
+                    Json(
+                        serde_json::json!({ "error": format!("Invalid multipart upload: {msg}") }),
+                    ),
+                )
+                    .into_response();
+            }
+        };
+        let mut field = next;
         let name = field.name().unwrap_or("").to_string();
         if name == "file" {
             let fname = field
                 .file_name()
                 .map(sanitize_filename)
                 .unwrap_or_else(|| "caller_audio.wav".to_string());
-            let dest = job_dir.join(&fname);
+            let dest = job_dir.join(format!("input_{fname}"));
             match stream_field_to_file(&mut field, &dest, MAX_UPLOAD_BYTES).await {
                 Ok(n) if n > 0 => input_path = Some(dest),
                 Ok(_) => {
@@ -568,6 +594,7 @@ async fn handle_process(
     let preset = match options.resolve_preset() {
         Ok(p) => p,
         Err(e) => {
+            let _ = std::fs::remove_dir_all(&job_dir);
             return (
                 StatusCode::BAD_REQUEST,
                 Json(serde_json::json!({ "error": e.to_string() })),
@@ -578,6 +605,7 @@ async fn handle_process(
     let output_format = match options.resolved_format() {
         Ok(f) => f,
         Err(e) => {
+            let _ = std::fs::remove_dir_all(&job_dir);
             return (
                 StatusCode::BAD_REQUEST,
                 Json(serde_json::json!({ "error": e.to_string() })),
@@ -596,6 +624,7 @@ async fn handle_process(
         guard.insert(cancel_id.clone(), Arc::clone(&cancel_arc));
     }
 
+    let cancel_for_task = Arc::clone(&cancel_arc);
     let res = tokio::task::spawn_blocking(move || {
         let has_video = if opts_clone.preserve_video {
             find_binary("ffprobe", None)
@@ -622,7 +651,7 @@ async fn handle_process(
             &in_clone,
             &output_path,
             &opts_clone,
-            Some(&cancel_arc),
+            Some(&cancel_for_task),
             |progress| {
                 if let Ok(mut g) = state_for_progress.current_stage.write() {
                     *g = Some(progress);
@@ -638,7 +667,12 @@ async fn handle_process(
     .await;
 
     if let Ok(mut guard) = state.active_cancels.write() {
-        guard.remove(&cancel_id);
+        if guard
+            .get(&cancel_id)
+            .is_some_and(|existing| Arc::ptr_eq(existing, &cancel_arc))
+        {
+            guard.remove(&cancel_id);
+        }
     }
 
     match res {
@@ -721,36 +755,51 @@ async fn audio_handler(
             if let Some(range_hdr) = req_headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
                 if let Some(spec) = range_hdr.strip_prefix("bytes=") {
                     let first = spec.split(',').next().unwrap_or("");
-                    let mut parts = first.splitn(2, '-');
-                    let start = parts
-                        .next()
-                        .unwrap_or("")
-                        .trim()
-                        .parse::<usize>()
-                        .unwrap_or(0);
-                    let end_str = parts.next().unwrap_or("").trim();
-                    let end = if end_str.is_empty() {
-                        total.saturating_sub(1)
-                    } else {
-                        end_str
-                            .parse::<usize>()
-                            .unwrap_or(total.saturating_sub(1))
-                            .min(total.saturating_sub(1))
-                    };
-                    if start <= end && start < total {
-                        let slice = bytes[start..=end].to_vec();
-                        let mut headers = HeaderMap::new();
-                        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
-                        headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-                        if let Ok(cr) =
-                            HeaderValue::from_str(&format!("bytes {start}-{end}/{total}"))
-                        {
-                            headers.insert(header::CONTENT_RANGE, cr);
+                    if let Some((start_raw, end_raw)) = first.split_once('-') {
+                        let start_str = start_raw.trim();
+                        let end_str = end_raw.trim();
+                        let (start_opt, end_opt) = if start_str.is_empty() {
+                            match end_str.parse::<usize>().ok().filter(|&n| n > 0) {
+                                Some(suffix) => (
+                                    Some(total.saturating_sub(suffix)),
+                                    Some(total.saturating_sub(1)),
+                                ),
+                                None => (None, None),
+                            }
+                        } else {
+                            let s = start_str.parse::<usize>().ok();
+                            let e = if end_str.is_empty() {
+                                Some(total.saturating_sub(1))
+                            } else {
+                                end_str
+                                    .parse::<usize>()
+                                    .ok()
+                                    .map(|e| e.min(total.saturating_sub(1)))
+                            };
+                            (s, e)
+                        };
+                        if let (Some(start), Some(end)) = (start_opt, end_opt) {
+                            if start <= end && start < total {
+                                let slice = bytes[start..=end].to_vec();
+                                let mut headers = HeaderMap::new();
+                                headers
+                                    .insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+                                headers.insert(
+                                    header::ACCEPT_RANGES,
+                                    HeaderValue::from_static("bytes"),
+                                );
+                                if let Ok(cr) =
+                                    HeaderValue::from_str(&format!("bytes {start}-{end}/{total}"))
+                                {
+                                    headers.insert(header::CONTENT_RANGE, cr);
+                                }
+                                if let Ok(cl) = HeaderValue::from_str(&slice.len().to_string()) {
+                                    headers.insert(header::CONTENT_LENGTH, cl);
+                                }
+                                return (StatusCode::PARTIAL_CONTENT, headers, slice)
+                                    .into_response();
+                            }
                         }
-                        if let Ok(cl) = HeaderValue::from_str(&slice.len().to_string()) {
-                            headers.insert(header::CONTENT_LENGTH, cl);
-                        }
-                        return (StatusCode::PARTIAL_CONTENT, headers, slice).into_response();
                     }
                 }
             }
@@ -864,22 +913,28 @@ mod tests {
     fn test_host_validation_blocks_dns_rebinding() {
         assert!(is_allowed_host("127.0.0.1:4747", None));
         assert!(is_allowed_host("localhost:4747", None));
+        assert!(is_allowed_host("[::1]:4747", None));
+        assert!(is_allowed_host("[::1]", None));
         assert!(is_allowed_host("127.0.0.1", None));
         assert!(is_allowed_host("pbx.example.com", Some("pbx.example.com")));
         assert!(!is_allowed_host("evil.example.com", None));
         assert!(!is_allowed_host("127.0.0.1.evil.com:4747", None));
+        assert!(!is_allowed_host("127.0.0.1@evil.com", None));
+        assert!(!is_allowed_host("[::1", None));
     }
 
     #[test]
     fn test_origin_validation_blocks_cross_site_csrf() {
         assert!(is_allowed_origin("http://127.0.0.1:4747", None));
         assert!(is_allowed_origin("http://localhost:4747", None));
+        assert!(is_allowed_origin("http://[::1]:4747", None));
         assert!(is_allowed_origin(
             "https://pbx.example.com",
             Some("pbx.example.com")
         ));
         assert!(!is_allowed_origin("https://evil.example.com", None));
         assert!(!is_allowed_origin("http://evil.com", None));
+        assert!(!is_allowed_origin("http://127.0.0.1:4747/path", None));
         assert!(!is_allowed_origin("null", None));
     }
 
