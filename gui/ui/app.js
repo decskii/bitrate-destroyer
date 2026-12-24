@@ -63,6 +63,13 @@
   let holdSeconds = 0;
   let quipInterval = null;
   let activeChannel = "b"; // "a" = original, "b" = destroyed
+  let waveformDurationSec = 0;
+  let waveformStartSec = 0;
+  let waveformEndSec = 0;
+  let lastReceiptItem = null;
+  let analyserNode = null;
+  let analyserData = null;
+  let audioGraphReady = false;
 
   // Web Audio Synthesizer for retro PBX SFX
   let audioCtx = null;
@@ -419,12 +426,20 @@
   function gatherOptions() {
     const chimeEnabled = $("opt-chime-enable").checked;
     const loopEnabled = $("opt-loop-enable").checked;
+    const useRegion = $("opt-use-region").checked && waveformDurationSec > 0;
+    const regionStart = useRegion ? Number(waveformStartSec.toFixed(2)) : null;
+    const regionLen =
+      useRegion && waveformEndSec > waveformStartSec + 0.5
+        ? Number((waveformEndSec - waveformStartSec).toFixed(2))
+        : null;
     return {
       preset: selectedPresetId,
       bitrate: $("adv-bitrate").value,
       output_format: $("adv-format").value,
-      trim_start_sec: null,
-      loop_seconds: loopEnabled ? Number($("opt-loop-sec").value) || 30 : null,
+      trim_start_sec: regionStart,
+      loop_seconds: loopEnabled
+        ? Number($("opt-loop-sec").value) || 30
+        : regionLen,
       loops: loopEnabled ? Math.max(1, Number($("opt-loop-count").value) || 1) : 1,
       chime_every: chimeEnabled ? Number($("opt-chime-sec").value) || 15 : null,
       interruption_path: isTauri ? interruptionPath : null,
@@ -485,6 +500,8 @@
     $("btn-preview").disabled = isProcessing || total === 0;
     if (total === 0) {
       $("destroy-btn-sub").textContent = "Drop a file to patch through";
+      $("waveform-section").classList.add("hidden");
+      waveformDurationSec = 0;
       setLcd("LINE READY — AWAITING CALLER AUDIO", HOLD_QUIPS[0], "standby");
     } else if (pending > 0) {
       $("destroy-btn-sub").textContent =
@@ -494,6 +511,7 @@
         `"Press DESTROY AUDIO to route ${total === 1 ? callerQueue[0].name : `${total} files`} through the PBX."`,
         "standby"
       );
+      loadWaveformForCaller(callerQueue[0]);
     } else {
       $("destroy-btn-sub").textContent = "Re-destroy queue with current settings";
     }
@@ -555,6 +573,7 @@
 
     isProcessing = true;
     playReceiverClick();
+    resetChainStrip();
     $("btn-destroy").disabled = true;
     $("btn-preview").disabled = true;
     startHoldTimer();
@@ -562,6 +581,7 @@
 
     try {
       const res = await api.destroyCaller(item, gatherOptions(), true);
+      markChainStagesDone(res.result.stage_codes || []);
       const previewItem = {
         ...item,
         name: `[5s PREVIEW] ${item.name}`,
@@ -579,6 +599,7 @@
         `"Like how awful it sounds? Hit DESTROY AUDIO to render the full file."`,
         "done"
       );
+      ensureAnalyserGraph();
       audioB.play().catch(() => {});
       $("btn-play").textContent = "❚❚ PAUSE";
     } catch (err) {
@@ -595,6 +616,7 @@
     if (isProcessing || callerQueue.length === 0) return;
     isProcessing = true;
     playReceiverClick();
+    resetChainStrip();
     $("btn-destroy").disabled = true;
     $("btn-preview").disabled = true;
     startHoldTimer();
@@ -624,6 +646,7 @@
       );
 
       try {
+        resetChainStrip();
         const res = await api.destroyCaller(item, options);
         item.status = "done";
         item.result = res.result;
@@ -631,6 +654,7 @@
         item.originalUrl = res.originalUrl;
         item.destroyedUrl = res.destroyedUrl;
         successCount += 1;
+        markChainStagesDone(res.result.stage_codes || []);
         renderQueue();
         loadMonitorForCaller(item);
       } catch (err) {
@@ -662,6 +686,305 @@
     }
   }
 
+  // Stage-by-Stage Signal-Chain LED Strip
+  function resetChainStrip() {
+    document.querySelectorAll("#chain-strip .chain-node").forEach((n) => {
+      n.classList.remove("active", "done");
+    });
+  }
+
+  function setChainStageActive(code) {
+    let seen = false;
+    document.querySelectorAll("#chain-strip .chain-node").forEach((n) => {
+      const stage = n.dataset.stage;
+      if (stage === code) {
+        n.classList.remove("done");
+        n.classList.add("active");
+        seen = true;
+      } else if (!seen && n.classList.contains("active")) {
+        n.classList.remove("active");
+        n.classList.add("done");
+      }
+    });
+  }
+
+  function markChainStagesDone(stageCodes) {
+    const set = new Set(stageCodes || []);
+    document.querySelectorAll("#chain-strip .chain-node").forEach((n) => {
+      n.classList.remove("active");
+      n.classList.toggle("done", set.has(n.dataset.stage));
+    });
+  }
+
+  // Live Dot-Matrix LCD Spectrum Visualizer
+  function ensureAnalyserGraph() {
+    if (audioGraphReady) return;
+    const ctx = getAudioCtx();
+    if (!ctx) return;
+    try {
+      analyserNode = ctx.createAnalyser();
+      analyserNode.fftSize = 256;
+      analyserNode.smoothingTimeConstant = 0.72;
+      analyserData = new Uint8Array(analyserNode.frequencyBinCount);
+
+      const srcA = ctx.createMediaElementSource(audioA);
+      const srcB = ctx.createMediaElementSource(audioB);
+      srcA.connect(analyserNode);
+      srcB.connect(analyserNode);
+      analyserNode.connect(ctx.destination);
+      audioGraphReady = true;
+    } catch {
+      // Fallback safely if media element already connected
+    }
+  }
+
+  function startLcdVizLoop() {
+    const canvas = $("lcd-viz");
+    if (!canvas) return;
+    const ctx = canvas.getContext("2d");
+    const w = canvas.width;
+    const h = canvas.height;
+    let tick = 0;
+
+    function frame() {
+      requestAnimationFrame(frame);
+      ctx.clearRect(0, 0, w, h);
+
+      const playing = !audioA.paused || !audioB.paused;
+      const labelEl = $("lcd-viz-label");
+
+      if (playing && analyserNode && analyserData) {
+        analyserNode.getByteFrequencyData(analyserData);
+        const bars = 28;
+        const step = Math.max(1, Math.floor(analyserData.length / bars));
+        const barW = Math.floor(w / bars) - 1;
+        ctx.fillStyle = "#1a2912";
+        for (let i = 0; i < bars; i++) {
+          const val = analyserData[i * step] / 255;
+          const bh = Math.max(2, Math.round(val * (h - 6)));
+          // Pixelated segmented LCD blocks
+          const blocks = Math.max(1, Math.floor(bh / 4));
+          for (let b = 0; b < blocks; b++) {
+            ctx.fillRect(i * (barW + 1) + 2, h - 3 - (b + 1) * 4, barW - 1, 3);
+          }
+        }
+        labelEl.textContent =
+          activeChannel === "a" ? "CH-A: FULL BAND" : "CH-B: PSTN CRUSH";
+      } else {
+        // Calm idle carrier pulse
+        tick += 0.06;
+        ctx.strokeStyle = "rgba(26, 41, 18, 0.55)";
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        for (let x = 0; x < w; x += 4) {
+          const y = h / 2 + Math.sin(x * 0.09 + tick) * (isProcessing ? 9 : 2);
+          if (x === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        }
+        ctx.stroke();
+        labelEl.textContent = isProcessing ? "CRUSHING SIGNAL…" : "CARRIER IDLE";
+      }
+    }
+    requestAnimationFrame(frame);
+  }
+
+  // Visual Waveform Trim / Loop Selector
+  async function loadWaveformForCaller(item) {
+    if (!item) return;
+    try {
+      let arrayBuf = null;
+      if (item.file) {
+        arrayBuf = await item.file.arrayBuffer();
+      } else if (isTauri && item.path) {
+        const resp = await fetch(pbxFileUrl(item.path, false));
+        if (resp.ok) arrayBuf = await resp.arrayBuffer();
+      }
+      if (!arrayBuf) return;
+
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      if (!Ctx) return;
+      const decodeCtx = new Ctx();
+      const audioBuf = await decodeCtx.decodeAudioData(arrayBuf.slice(0));
+      decodeCtx.close().catch(() => {});
+
+      waveformDurationSec = audioBuf.duration || 0;
+      waveformStartSec = 0;
+      waveformEndSec = waveformDurationSec;
+
+      $("wf-start").max = String(waveformDurationSec.toFixed(1));
+      $("wf-end").max = String(waveformDurationSec.toFixed(1));
+      $("wf-start").value = "0";
+      $("wf-end").value = String(waveformDurationSec.toFixed(1));
+      updateWaveformSelectionUi();
+      drawWaveformCanvas(audioBuf);
+      $("waveform-section").classList.remove("hidden");
+    } catch {
+      // Non-decodable video/codec containers gracefully skip visual waveform
+    }
+  }
+
+  function drawWaveformCanvas(audioBuf) {
+    const canvas = $("waveform-canvas");
+    const ctx = canvas.getContext("2d");
+    const w = canvas.width;
+    const h = canvas.height;
+    ctx.clearRect(0, 0, w, h);
+
+    const data = audioBuf.getChannelData(0);
+    const bars = 120;
+    const blockSize = Math.max(1, Math.floor(data.length / bars));
+    const barW = w / bars;
+    ctx.fillStyle = "#9cb376";
+    for (let i = 0; i < bars; i++) {
+      let peak = 0;
+      const start = i * blockSize;
+      for (let j = 0; j < blockSize; j += 8) {
+        const v = Math.abs(data[start + j] || 0);
+        if (v > peak) peak = v;
+      }
+      const bh = Math.max(2, peak * (h - 8));
+      ctx.fillRect(i * barW + 0.5, (h - bh) / 2, Math.max(1.5, barW - 1), bh);
+    }
+  }
+
+  function updateWaveformSelectionUi() {
+    $("wf-start-val").textContent = `${waveformStartSec.toFixed(1)}s`;
+    $("wf-end-val").textContent = `${waveformEndSec.toFixed(1)}s`;
+    const sel = $("wf-selection");
+    if (waveformDurationSec > 0) {
+      const leftPct = (waveformStartSec / waveformDurationSec) * 100;
+      const widthPct = Math.max(
+        1,
+        ((waveformEndSec - waveformStartSec) / waveformDurationSec) * 100
+      );
+      sel.style.left = `${leftPct}%`;
+      sel.style.width = `${widthPct}%`;
+    }
+  }
+
+  // Shareable Call-Centre Thermal Destruction Receipt
+  function buildAsciiReceipt(item) {
+    const r = item.result;
+    const inKb = (r.in_stats.bitrate_bps / 1000).toFixed(1);
+    const outKb = (r.out_stats.bitrate_bps / 1000).toFixed(1);
+    const pct =
+      r.in_stats.size_bytes > 0
+        ? ((1 - r.out_stats.size_bytes / r.in_stats.size_bytes) * 100).toFixed(1)
+        : "0.0";
+    const dignity = Math.max(0, 100 - Number(pct)).toFixed(1);
+    const bars = "█".repeat(r.signal_bars || 5) + "░".repeat(5 - (r.signal_bars || 5));
+    return [
+      "================================",
+      "       HOLD-LINE 2006 PBX       ",
+      "   AUDIO DESTRUCTION RECEIPT    ",
+      "================================",
+      `FILE    : ${item.name}`,
+      `PRESET  : ${r.preset_id.toUpperCase()}`,
+      `SIGNAL  : ${bars} (${r.signal_bars || 5}/5)`,
+      `SIZE    : ${formatBytes(r.in_stats.size_bytes)} -> ${formatBytes(r.out_stats.size_bytes)}`,
+      `BITRATE : ${inKb}k -> ${outKb} kbps`,
+      `HOPS    : ${(r.stage_codes || []).join(" -> ").toUpperCase()}`,
+      "--------------------------------",
+      `BANDWIDTH OBLITERATED : ${pct}%`,
+      `DIGNITY REMAINING     : ${dignity}%`,
+      "--------------------------------",
+      "THANK YOU FOR HOLDING. CALLER #47",
+      "================================",
+    ].join("\n");
+  }
+
+  function drawThermalReceipt(item) {
+    const canvas = $("receipt-canvas");
+    const ctx = canvas.getContext("2d");
+    const w = canvas.width;
+    const h = canvas.height;
+    const r = item.result;
+
+    // Warm thermal paper background
+    ctx.fillStyle = "#f7f3e8";
+    ctx.fillRect(0, 0, w, h);
+
+    // Subtle paper edge perforation
+    ctx.fillStyle = "#242629";
+    for (let x = 0; x < w; x += 14) {
+      ctx.beginPath();
+      ctx.arc(x + 7, 0, 4, 0, Math.PI);
+      ctx.fill();
+      ctx.beginPath();
+      ctx.arc(x + 7, h, 4, Math.PI, Math.PI * 2);
+      ctx.fill();
+    }
+
+    ctx.fillStyle = "#1e1d1a";
+    ctx.textAlign = "center";
+    ctx.font = "bold 20px Consolas, monospace";
+    ctx.fillText("HOLD-LINE 2006 PBX", w / 2, 42);
+    ctx.font = "bold 12px Consolas, monospace";
+    ctx.fillText("OFFICIAL AUDIO DESTRUCTION RECEIPT", w / 2, 62);
+    ctx.fillText("====================================", w / 2, 80);
+
+    const inKb = (r.in_stats.bitrate_bps / 1000).toFixed(1);
+    const outKb = (r.out_stats.bitrate_bps / 1000).toFixed(1);
+    const pct =
+      r.in_stats.size_bytes > 0
+        ? ((1 - r.out_stats.size_bytes / r.in_stats.size_bytes) * 100).toFixed(1)
+        : "0.0";
+    const dignity = Math.max(0, 100 - Number(pct)).toFixed(1);
+    const bars = "█".repeat(r.signal_bars || 5) + "░".repeat(5 - (r.signal_bars || 5));
+
+    ctx.textAlign = "left";
+    ctx.font = "13px Consolas, monospace";
+    const rows = [
+      ["CALLER FILE", item.name.slice(0, 24)],
+      ["PRESET LINE", r.preset_id.toUpperCase()],
+      ["CELL SIGNAL", `${bars} (${r.signal_bars || 5}/5)`],
+      ["ORIGINAL", `${formatBytes(r.in_stats.size_bytes)} @ ${inKb}k`],
+      ["DESTROYED", `${formatBytes(r.out_stats.size_bytes)} @ ${outKb}k`],
+      ["FORMAT", r.preserved_video ? "MP4 (VIDEO KEPT)" : r.output_format.toUpperCase()],
+      ["CODEC HOPS", `${r.stages_run} STAGES`],
+    ];
+
+    let y = 108;
+    rows.forEach(([k, v]) => {
+      ctx.fillStyle = "#5a564c";
+      ctx.fillText(k, 24, y);
+      ctx.fillStyle = "#1e1d1a";
+      ctx.textAlign = "right";
+      ctx.fillText(v, w - 24, y);
+      ctx.textAlign = "left";
+      y += 28;
+    });
+
+    ctx.textAlign = "center";
+    ctx.fillStyle = "#5a564c";
+    ctx.fillText("------------------------------------", w / 2, y + 6);
+
+    ctx.fillStyle = "#c9382b";
+    ctx.font = "bold 18px Consolas, monospace";
+    ctx.fillText(`BANDWIDTH CRUSHED: ${pct}%`, w / 2, y + 36);
+    ctx.fillStyle = "#1e1d1a";
+    ctx.font = "bold 13px Consolas, monospace";
+    ctx.fillText(`ESTIMATED DIGNITY REMAINING: ${dignity}%`, w / 2, y + 60);
+
+    // Faux thermal barcode
+    const bx = 56;
+    const by = y + 80;
+    ctx.fillStyle = "#1e1d1a";
+    for (let i = 0; i < 66; i++) {
+      const bw = ((i * 7 + r.out_stats.size_bytes) % 3) + 1;
+      if (i % 2 === 0) ctx.fillRect(bx + i * 4, by, bw, 36);
+    }
+    ctx.font = "11px Consolas, monospace";
+    ctx.fillText("CALLER #47 · THANK YOU FOR HOLDING", w / 2, by + 54);
+  }
+
+  function openReceiptModal(item) {
+    lastReceiptItem = item;
+    drawThermalReceipt(item);
+    $("receipt-feedback").textContent = "";
+    $("receipt-modal").classList.remove("hidden");
+  }
+
   // A/B Line Monitor
   const audioA = $("audio-a");
   const audioB = $("audio-b");
@@ -678,6 +1001,7 @@
 
   function loadMonitorForCaller(item) {
     activeCallerId = item.id;
+    lastReceiptItem = item;
     renderQueue();
     stopPlayback();
 
@@ -782,6 +1106,18 @@
         : h.error || "FFmpeg not found on PATH";
       $("led-bank").title = summary;
       $("settings-ffmpeg-msg").textContent = summary;
+
+      // Smart Missing-FFmpeg Helper Banner
+      const missing = !h.ffmpeg_found || !h.ffprobe_found;
+      $("ffmpeg-banner").classList.toggle("hidden", !missing);
+      if (missing) {
+        const isMac = navigator.userAgent.includes("Mac");
+        $("ffmpeg-install-cmd").textContent = isWindows
+          ? "winget install Gyan.FFmpeg"
+          : isMac
+          ? "brew install ffmpeg"
+          : "sudo apt install ffmpeg";
+      }
     } catch (e) {
       $("settings-ffmpeg-msg").textContent = `Health check failed: ${e}`;
     }
@@ -991,6 +1327,7 @@
         .listen("destroy-stage", (ev) => {
           const p = ev.payload;
           if (p && isProcessing) {
+            setChainStageActive(p.code);
             setLcd(
               `STAGE ${p.stage_index}/${p.total_stages} · ${p.label.toUpperCase()}`,
               undefined,
@@ -1001,10 +1338,77 @@
         .catch(() => {});
     }
 
+    // Missing-FFmpeg banner actions
+    $("btn-copy-ffmpeg-cmd").addEventListener("click", async () => {
+      const cmd = $("ffmpeg-install-cmd").textContent;
+      try {
+        await navigator.clipboard.writeText(cmd);
+        $("btn-copy-ffmpeg-cmd").textContent = "Copied!";
+        setTimeout(() => ($("btn-copy-ffmpeg-cmd").textContent = "Copy Command"), 1800);
+      } catch {}
+    });
+    $("btn-banner-settings").addEventListener("click", () => $("btn-settings").click());
+
+    // Waveform Trim / Loop sliders
+    $("wf-start").addEventListener("input", (e) => {
+      waveformStartSec = Math.min(Number(e.target.value), Math.max(0, waveformEndSec - 0.5));
+      e.target.value = String(waveformStartSec);
+      $("opt-use-region").checked = true;
+      updateWaveformSelectionUi();
+    });
+    $("wf-end").addEventListener("input", (e) => {
+      waveformEndSec = Math.max(Number(e.target.value), waveformStartSec + 0.5);
+      e.target.value = String(waveformEndSec);
+      $("opt-use-region").checked = true;
+      updateWaveformSelectionUi();
+    });
+
+    // Receipt Modal actions
+    $("btn-receipt").addEventListener("click", () => {
+      const item = callerQueue.find((c) => c.id === activeCallerId) || lastReceiptItem;
+      if (item && item.result) openReceiptModal(item);
+    });
+    const closeReceipt = () => $("receipt-modal").classList.add("hidden");
+    $("btn-close-receipt").addEventListener("click", closeReceipt);
+    $("receipt-modal").addEventListener("click", (e) => {
+      if (e.target === $("receipt-modal")) closeReceipt();
+    });
+    $("btn-copy-receipt-txt").addEventListener("click", async () => {
+      if (!lastReceiptItem) return;
+      try {
+        await navigator.clipboard.writeText(buildAsciiReceipt(lastReceiptItem));
+        $("receipt-feedback").textContent = "ASCII receipt copied to clipboard!";
+      } catch {
+        $("receipt-feedback").textContent = "Clipboard unavailable in this context.";
+      }
+    });
+    $("btn-download-receipt").addEventListener("click", () => {
+      const a = document.createElement("a");
+      a.download = `holdline2006_receipt.png`;
+      a.href = $("receipt-canvas").toDataURL("image/png");
+      a.click();
+      $("receipt-feedback").textContent = "Downloaded PNG receipt!";
+    });
+    $("btn-copy-receipt-img").addEventListener("click", () => {
+      $("receipt-canvas").toBlob(async (blob) => {
+        if (!blob || !navigator.clipboard?.write || typeof ClipboardItem === "undefined") {
+          $("receipt-feedback").textContent = "Image clipboard unsupported — use Download PNG!";
+          return;
+        }
+        try {
+          await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
+          $("receipt-feedback").textContent = "Receipt PNG copied to clipboard!";
+        } catch {
+          $("receipt-feedback").textContent = "Clipboard blocked — use Download PNG!";
+        }
+      }, "image/png");
+    });
+
     // A/B Player controls
     $("btn-ab-a").addEventListener("click", () => setAbChannel("a", true));
     $("btn-ab-b").addEventListener("click", () => setAbChannel("b", true));
     $("btn-play").addEventListener("click", () => {
+      ensureAnalyserGraph();
       const el = currentAudio();
       if (el.paused) {
         el.play().catch(() => {});
@@ -1038,9 +1442,12 @@
     updateRackVisibility();
     renderSignalBars();
     wireEvents();
+    startLcdVizLoop();
 
     try {
-      presets = await api.getPresets();
+      const CORE_PRESET_IDS = ["hold-queue", "nuclear", "nokia-3310", "office-pbx"];
+      const all = await api.getPresets();
+      presets = all.filter((p) => CORE_PRESET_IDS.includes(p.id));
       renderPresets();
       const def = presets.find((p) => p.id === selectedPresetId) || presets[0];
       if (def) {

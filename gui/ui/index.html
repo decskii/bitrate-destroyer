@@ -42,6 +42,19 @@
       </div>
     </header>
 
+    <!-- Smart Missing-FFmpeg Helper Banner (hidden when FFmpeg is healthy) -->
+    <section id="ffmpeg-banner" class="ffmpeg-banner hidden" role="alert">
+      <div class="ffmpeg-banner-text">
+        <strong>⚠ FFmpeg not detected on PATH</strong>
+        <span>Install FFmpeg locally so HOLD-LINE 2006 can crush audio on your device:</span>
+      </div>
+      <div class="ffmpeg-banner-actions">
+        <code id="ffmpeg-install-cmd">winget install Gyan.FFmpeg</code>
+        <button id="btn-copy-ffmpeg-cmd" class="hw-btn small" type="button">Copy Command</button>
+        <button id="btn-banner-settings" class="hw-btn small" type="button">Locate Manually…</button>
+      </div>
+    </section>
+
     <!-- Backlit LCD Display -->
     <section class="lcd-bezel" aria-live="polite">
       <div class="lcd-screen">
@@ -52,13 +65,34 @@
             <span id="hold-label">STANDBY</span>
           </span>
         </div>
-        <div class="lcd-message" id="lcd-message">
-          "Your call is very important to us. Drag &amp; drop any audio or video file into the trunk below."
+        <div class="lcd-mid-row">
+          <div class="lcd-message" id="lcd-message">
+            "Your call is very important to us. Drag &amp; drop any audio or video file into the trunk below."
+          </div>
+          <div class="lcd-viz-wrap" title="Live dot-matrix audio spectrum (flip A/B during playback to watch highs &amp; lows vanish)">
+            <canvas id="lcd-viz" width="220" height="44"></canvas>
+            <span class="lcd-viz-label" id="lcd-viz-label">CARRIER IDLE</span>
+          </div>
         </div>
         <div class="lcd-bottom-row">
           <span id="lcd-preset-info">PRESET: HOLD QUEUE 2006 · 8k MP3</span>
           <span class="lcd-timer">HOLD TIME: <strong id="lcd-timer">00:00</strong></span>
         </div>
+      </div>
+
+      <!-- Live Stage-by-Stage Signal-Chain LED Strip -->
+      <div class="chain-strip" id="chain-strip" aria-label="Signal chain progress">
+        <span class="chain-node" data-stage="pstn"><i class="chain-led"></i>PSTN EQ</span>
+        <span class="chain-arrow">&rarr;</span>
+        <span class="chain-node" data-stage="g726"><i class="chain-led"></i>G.726</span>
+        <span class="chain-arrow">&rarr;</span>
+        <span class="chain-node" data-stage="gsm"><i class="chain-led"></i>GSM</span>
+        <span class="chain-arrow">&rarr;</span>
+        <span class="chain-node" data-stage="amr"><i class="chain-led"></i>AMR-NB</span>
+        <span class="chain-arrow">&rarr;</span>
+        <span class="chain-node" data-stage="encode"><i class="chain-led"></i>ENCODE</span>
+        <span class="chain-arrow">&rarr;</span>
+        <span class="chain-node" data-stage="remux"><i class="chain-led"></i>VIDEO</span>
       </div>
     </section>
 
@@ -86,13 +120,36 @@
           </div>
           <ul id="queue-list" class="queue-list"></ul>
         </div>
+
+        <!-- Visual Waveform Trim / Loop Region Selector -->
+        <div id="waveform-section" class="waveform-section hidden">
+          <div class="panel-label">
+            <span>WAVEFORM REGION // TRIM &amp; PREVIEW SLICE</span>
+            <label class="wf-enable-label">
+              <input type="checkbox" id="opt-use-region" />
+              <span>Use Region</span>
+            </label>
+          </div>
+          <div class="wf-canvas-wrap">
+            <canvas id="waveform-canvas" width="420" height="58"></canvas>
+            <div id="wf-selection" class="wf-selection"></div>
+          </div>
+          <div class="wf-controls">
+            <label>Start: <strong id="wf-start-val">0.0s</strong>
+              <input type="range" id="wf-start" min="0" max="100" step="0.1" value="0" />
+            </label>
+            <label>End: <strong id="wf-end-val">30.0s</strong>
+              <input type="range" id="wf-end" min="0" max="100" step="0.1" value="100" />
+            </label>
+          </div>
+        </div>
       </section>
 
       <!-- Right column: Preset Keypad + Quick Switches + DESTROY -->
       <section class="panel control-panel">
         <div class="panel-label">
           <span>SELECT DEGRADATION LINE</span>
-          <span class="panel-tag">9-KEY PBX PAD</span>
+          <span class="panel-tag">4 PRESETS</span>
         </div>
 
         <div id="preset-grid" class="preset-grid">
@@ -251,6 +308,7 @@
       <div class="panel-label">
         <span id="monitor-title">LINE MONITOR // A/B AUDITION</span>
         <div class="monitor-actions">
+          <button id="btn-receipt" class="hw-btn small" type="button">🧾 Receipt</button>
           <button id="btn-save-as" class="hw-btn small" type="button">Save As…</button>
           <button id="btn-reveal" class="hw-btn small" type="button">Reveal in Folder</button>
         </div>
@@ -341,9 +399,28 @@
     </div>
   </div>
 
+  <!-- Destruction Receipt Modal -->
+  <div id="receipt-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="receipt-heading">
+    <div class="modal-card receipt-modal-card">
+      <div class="modal-header">
+        <h2 id="receipt-heading">🧾 CALL-CENTRE DESTRUCTION RECEIPT</h2>
+        <button id="btn-close-receipt" class="hw-btn small" type="button">CLOSE</button>
+      </div>
+      <div class="modal-body receipt-body">
+        <canvas id="receipt-canvas" width="380" height="470"></canvas>
+        <div class="receipt-actions">
+          <button id="btn-copy-receipt-img" class="hw-btn small" type="button">Copy PNG</button>
+          <button id="btn-download-receipt" class="hw-btn small" type="button">Download PNG</button>
+          <button id="btn-copy-receipt-txt" class="hw-btn small" type="button">Copy ASCII Text</button>
+        </div>
+        <div id="receipt-feedback" class="muted"></div>
+      </div>
+    </div>
+  </div>
+
   <!-- Hidden audio elements for seamless A/B switching -->
-  <audio id="audio-a" preload="auto"></audio>
-  <audio id="audio-b" preload="auto"></audio>
+  <audio id="audio-a" preload="auto" crossorigin="anonymous"></audio>
+  <audio id="audio-b" preload="auto" crossorigin="anonymous"></audio>
 
   <script src="app.js"></script>
 </body>
