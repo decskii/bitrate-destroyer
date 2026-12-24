@@ -1,11 +1,13 @@
 //! Tauri v2 desktop backend for HOLD-LINE 2006.
 
 use bitrate_destroyer_core::{
-    all_presets, check_ffmpeg_health, destroy_audio_file, resolve_output_path, DegradationPreset,
-    DestroyOptions, DestroyResult, FfmpegHealth,
+    all_presets, check_ffmpeg_health, destroy_audio_file_with_progress, find_binary, probe_audio,
+    resolve_output_path, AudioStats, DegradationPreset, DestroyOptions, DestroyResult,
+    FfmpegHealth,
 };
 use std::path::{Path, PathBuf};
 use tauri::http::{header, Response, StatusCode};
+use tauri::{AppHandle, Emitter};
 
 #[tauri::command]
 fn get_presets() -> Vec<DegradationPreset> {
@@ -22,6 +24,19 @@ async fn check_health(
     })
     .await
     .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn probe_file(
+    input_path: String,
+    ffprobe_path: Option<String>,
+) -> Result<AudioStats, String> {
+    tokio::task::spawn_blocking(move || {
+        let ffprobe_exe = find_binary("ffprobe", ffprobe_path.as_deref()).map_err(|e| e.to_string())?;
+        probe_audio(&ffprobe_exe, Path::new(&input_path)).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -49,6 +64,20 @@ async fn pick_files() -> Result<Vec<String>, String> {
 }
 
 #[tauri::command]
+async fn pick_interruption_file() -> Result<Option<String>, String> {
+    tokio::task::spawn_blocking(|| {
+        rfd::FileDialog::new()
+            .set_title("Select Custom Operator Interruption Audio Clip")
+            .add_filter("Audio", &["mp3", "wav", "flac", "ogg", "m4a", "aac", "opus"])
+            .add_filter("All Files", &["*"])
+            .pick_file()
+            .map(|p| p.display().to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn pick_folder() -> Result<Option<String>, String> {
     tokio::task::spawn_blocking(|| {
         rfd::FileDialog::new()
@@ -62,6 +91,7 @@ async fn pick_folder() -> Result<Option<String>, String> {
 
 #[tauri::command]
 async fn destroy_file(
+    app: AppHandle,
     input_path: String,
     output_dir: Option<String>,
     options: DestroyOptions,
@@ -70,13 +100,51 @@ async fn destroy_file(
         let in_path = PathBuf::from(&input_path);
         let preset = options.resolve_preset().map_err(|e| e.to_string())?;
         let fmt = options.resolved_format().map_err(|e| e.to_string())?;
+        let has_video = if options.preserve_video {
+            find_binary("ffprobe", options.ffprobe_path.as_deref())
+                .ok()
+                .and_then(|fp| probe_audio(&fp, &in_path).ok())
+                .map(|s| s.has_video)
+                .unwrap_or(false)
+        } else {
+            false
+        };
         let out_dir_pb = output_dir
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(PathBuf::from);
-        let out_path = resolve_output_path(&in_path, out_dir_pb.as_deref(), &preset, &fmt);
-        destroy_audio_file(&in_path, &out_path, &options).map_err(|e| e.to_string())
+        let out_path =
+            resolve_output_path(&in_path, out_dir_pb.as_deref(), &preset, &fmt, has_video);
+        destroy_audio_file_with_progress(&in_path, &out_path, &options, |progress| {
+            let _ = app.emit("destroy-stage", &progress);
+        })
+        .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn preview_file(
+    app: AppHandle,
+    input_path: String,
+    mut options: DestroyOptions,
+) -> Result<DestroyResult, String> {
+    tokio::task::spawn_blocking(move || {
+        let in_path = PathBuf::from(&input_path);
+        options.preserve_video = false;
+        options.loop_seconds = Some(options.loop_seconds.unwrap_or(5.0).min(8.0).max(2.0));
+        options.loops = Some(1);
+        let preset = options.resolve_preset().map_err(|e| e.to_string())?;
+        let fmt = options.resolved_format().map_err(|e| e.to_string())?;
+        let preview_dir = std::env::temp_dir().join("holdline2006_previews");
+        let _ = std::fs::create_dir_all(&preview_dir);
+        let out_path = preview_dir.join(format!("preview_{}.{fmt}", preset.id));
+        destroy_audio_file_with_progress(&in_path, &out_path, &options, |progress| {
+            let _ = app.emit("destroy-stage", &progress);
+        })
+        .map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -94,7 +162,7 @@ async fn save_as_copy(source_path: String) -> Result<Option<String>, String> {
             .and_then(|s| s.to_str())
             .unwrap_or("destroyed.mp3");
         let dest = rfd::FileDialog::new()
-            .set_title("Save Destroyed Audio As")
+            .set_title("Save Destroyed File As")
             .set_file_name(default_name)
             .save_file();
         if let Some(target) = dest {
@@ -191,9 +259,12 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_presets,
             check_health,
+            probe_file,
             pick_files,
+            pick_interruption_file,
             pick_folder,
             destroy_file,
+            preview_file,
             save_as_copy,
             reveal_in_folder
         ])

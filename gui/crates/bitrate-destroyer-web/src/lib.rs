@@ -6,8 +6,8 @@ use axum::response::{Html, IntoResponse, Json, Response};
 use axum::routing::{get, post};
 use axum::Router;
 use bitrate_destroyer_core::{
-    all_presets, check_ffmpeg_health, destroy_audio_file, resolve_output_path, DestroyOptions,
-    DestroyResult,
+    all_presets, check_ffmpeg_health, destroy_audio_file, find_binary, probe_audio,
+    resolve_output_path, DestroyOptions, DestroyResult,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -127,12 +127,15 @@ async fn health_handler(Query(q): Query<HealthQuery>) -> impl IntoResponse {
     Json(h)
 }
 
-async fn destroy_handler(
-    State(state): State<Arc<AppState>>,
+async fn handle_process(
+    state: Arc<AppState>,
     mut multipart: Multipart,
+    is_preview: bool,
 ) -> Response {
     let mut file_bytes: Option<Vec<u8>> = None;
     let mut file_name = String::from("caller_audio.wav");
+    let mut intr_bytes: Option<Vec<u8>> = None;
+    let mut intr_name = String::from("interruption.wav");
     let mut options = DestroyOptions::default();
 
     while let Ok(Some(field)) = multipart.next_field().await {
@@ -149,6 +152,15 @@ async fn destroy_handler(
                         Json(serde_json::json!({ "error": format!("Upload error: {e}") })),
                     )
                         .into_response();
+                }
+            }
+        } else if name == "interruption" {
+            if let Some(fname) = field.file_name() {
+                intr_name = sanitize_filename(fname);
+            }
+            if let Ok(b) = field.bytes().await {
+                if !b.is_empty() {
+                    intr_bytes = Some(b.to_vec());
                 }
             }
         } else if name == "options" {
@@ -202,6 +214,19 @@ async fn destroy_handler(
             .into_response();
     }
 
+    if let Some(ib) = intr_bytes {
+        let intr_path = job_dir.join(format!("intr_{intr_name}"));
+        if tokio::fs::write(&intr_path, &ib).await.is_ok() {
+            options.interruption_path = Some(intr_path.display().to_string());
+        }
+    }
+
+    if is_preview {
+        options.preserve_video = false;
+        options.loop_seconds = Some(options.loop_seconds.unwrap_or(5.0).min(8.0).max(2.0));
+        options.loops = Some(1);
+    }
+
     let preset = match options.resolve_preset() {
         Ok(p) => p,
         Err(e) => {
@@ -223,23 +248,34 @@ async fn destroy_handler(
         }
     };
 
-    let out_dir = job_dir.join("out");
-    let output_path = resolve_output_path(&input_path, Some(&out_dir), &preset, &output_format);
-    let download_name = output_path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("destroyed.mp3")
-        .to_string();
-
     let in_clone = input_path.clone();
-    let out_clone = output_path.clone();
+    let out_dir = job_dir.join("out");
     let opts_clone = options.clone();
 
-    let res = tokio::task::spawn_blocking(move || destroy_audio_file(&in_clone, &out_clone, &opts_clone))
-        .await;
+    let res = tokio::task::spawn_blocking(move || {
+        let has_video = if opts_clone.preserve_video {
+            find_binary("ffprobe", opts_clone.ffprobe_path.as_deref())
+                .ok()
+                .and_then(|fp| probe_audio(&fp, &in_clone).ok())
+                .map(|s| s.has_video)
+                .unwrap_or(false)
+        } else {
+            false
+        };
+        let output_path =
+            resolve_output_path(&in_clone, Some(&out_dir), &preset, &output_format, has_video);
+        let download_name = output_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("destroyed.mp3")
+            .to_string();
+        let result = destroy_audio_file(&in_clone, &output_path, &opts_clone)?;
+        Ok::<_, bitrate_destroyer_core::DestroyerError>((output_path, download_name, result))
+    })
+    .await;
 
     match res {
-        Ok(Ok(result)) => {
+        Ok(Ok((output_path, download_name, result))) => {
             if let Ok(mut guard) = state.jobs.write() {
                 guard.insert(
                     job_id.clone(),
@@ -263,6 +299,14 @@ async fn destroy_handler(
         )
             .into_response(),
     }
+}
+
+async fn destroy_handler(State(state): State<Arc<AppState>>, multipart: Multipart) -> Response {
+    handle_process(state, multipart, false).await
+}
+
+async fn preview_handler(State(state): State<Arc<AppState>>, multipart: Multipart) -> Response {
+    handle_process(state, multipart, true).await
 }
 
 async fn audio_handler(
@@ -336,9 +380,10 @@ pub fn build_router() -> std::io::Result<Router> {
         .route("/api/presets", get(presets_handler))
         .route("/api/health", get(health_handler))
         .route("/api/destroy", post(destroy_handler))
+        .route("/api/preview", post(preview_handler))
         .route("/api/audio/{job_id}/{kind}", get(audio_handler))
         .route("/api/download/{job_id}", get(download_handler))
-        .layer(DefaultBodyLimit::max(512 * 1024 * 1024)) // 512 MB max upload
+        .layer(DefaultBodyLimit::max(512 * 1024 * 1024))
         .with_state(state))
 }
 

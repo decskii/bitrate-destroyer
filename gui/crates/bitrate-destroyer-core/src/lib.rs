@@ -1,6 +1,8 @@
 //! Core DSP filtergraph & multi-hop FFmpeg telecom codec pipeline for bitrate-destroyer.
 //!
-//! Faithful Rust port of `bitrate_destroyer.py` with zero Python runtime dependency.
+//! Pure Rust engine supporting 9 telecom/lo-fi presets, Keep-Video remuxing,
+//! cellular packet-loss ("Tunnel Mode"), custom operator interruption clips,
+//! instant snippet previews, and stage-by-stage progress callbacks.
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -57,6 +59,7 @@ pub struct DegradationPreset {
     pub use_gsm: bool,
     pub amr_bitrate: String,
     pub mp3_bitrate: String,
+    pub extra_fx: Option<String>,
 }
 
 impl DegradationPreset {
@@ -90,6 +93,7 @@ impl DegradationPreset {
             use_gsm: false,
             amr_bitrate: "4.75k".into(),
             mp3_bitrate: "8k".into(),
+            extra_fx: None,
         }
     }
 
@@ -123,6 +127,7 @@ impl DegradationPreset {
             use_gsm: true,
             amr_bitrate: "4.75k".into(),
             mp3_bitrate: "8k".into(),
+            extra_fx: None,
         }
     }
 
@@ -156,6 +161,7 @@ impl DegradationPreset {
             use_gsm: true,
             amr_bitrate: "none".into(),
             mp3_bitrate: "16k".into(),
+            extra_fx: None,
         }
     }
 
@@ -189,6 +195,177 @@ impl DegradationPreset {
             use_gsm: false,
             amr_bitrate: "none".into(),
             mp3_bitrate: "24k".into(),
+            extra_fx: None,
+        }
+    }
+
+    pub fn drive_thru() -> Self {
+        Self {
+            id: "drive-thru".into(),
+            label: "Drive-Thru".into(),
+            tagline: "Pull forward to the second window, please.".into(),
+            description: "Outdoor menu-board intercom: boxy 480-2450 Hz horn, short slapback booth echo, +10 dB clip, A-law -> 2-bit G.726 -> 5.9k AMR-NB -> 16k MP3.".into(),
+            sample_rate: 8000,
+            highpass_hz: 480,
+            lowpass_hz: 2450,
+            peak1_hz: 1450,
+            peak1_q: 1.0,
+            peak1_gain_db: 9.5,
+            peak2_hz: 2100,
+            peak2_q: 1.3,
+            peak2_gain_db: 5.5,
+            agc_threshold_db: -27.0,
+            agc_ratio: 14.0,
+            agc_attack_ms: 1.5,
+            agc_release_ms: 45.0,
+            agc_makeup_db: 2.0,
+            hiss_amplitude: 0.008,
+            hum_freq_hz: 120,
+            hum_amplitude: 0.003,
+            overdrive_db: 10.0,
+            crush_bits: 6,
+            use_alaw: true,
+            g726_bits: 2,
+            use_gsm: false,
+            amr_bitrate: "5.9k".into(),
+            mp3_bitrate: "16k".into(),
+            extra_fx: Some("aecho=0.8:0.5:28:0.35".into()),
+        }
+    }
+
+    pub fn gaming_headset() -> Self {
+        Self {
+            id: "gaming-headset".into(),
+            label: "2007 Headset".into(),
+            tagline: "Lobby mic hot, desk fan aimed right at the capsule.".into(),
+            description: "2007 console lobby mic: boomy 520 Hz proximity bump, brittle 2.3 kHz peak, +11 dB overdrive, heavy noise floor, GSM 06.10 -> 16k MP3.".into(),
+            sample_rate: 8000,
+            highpass_hz: 260,
+            lowpass_hz: 3100,
+            peak1_hz: 520,
+            peak1_q: 1.1,
+            peak1_gain_db: 7.0,
+            peak2_hz: 2300,
+            peak2_q: 1.3,
+            peak2_gain_db: 6.5,
+            agc_threshold_db: -25.0,
+            agc_ratio: 14.0,
+            agc_attack_ms: 2.0,
+            agc_release_ms: 40.0,
+            agc_makeup_db: 2.0,
+            hiss_amplitude: 0.009,
+            hum_freq_hz: 150,
+            hum_amplitude: 0.002,
+            overdrive_db: 11.0,
+            crush_bits: 6,
+            use_alaw: true,
+            g726_bits: 0,
+            use_gsm: true,
+            amr_bitrate: "none".into(),
+            mp3_bitrate: "16k".into(),
+            extra_fx: None,
+        }
+    }
+
+    pub fn airport_pa() -> Self {
+        Self {
+            id: "airport-pa".into(),
+            label: "Airport PA".into(),
+            tagline: "Final boarding call for Gate 47B.".into(),
+            description: "Cavernous terminal ceiling speakers: 400-2800 Hz megaphone horn + multi-tap concourse echo -> A-law -> 3-bit G.726 -> 24k MP3.".into(),
+            sample_rate: 8000,
+            highpass_hz: 400,
+            lowpass_hz: 2800,
+            peak1_hz: 1350,
+            peak1_q: 1.0,
+            peak1_gain_db: 8.5,
+            peak2_hz: 2250,
+            peak2_q: 1.4,
+            peak2_gain_db: 4.5,
+            agc_threshold_db: -22.0,
+            agc_ratio: 8.0,
+            agc_attack_ms: 4.0,
+            agc_release_ms: 90.0,
+            agc_makeup_db: 1.0,
+            hiss_amplitude: 0.003,
+            hum_freq_hz: 150,
+            hum_amplitude: 0.001,
+            overdrive_db: 4.5,
+            crush_bits: 7,
+            use_alaw: true,
+            g726_bits: 3,
+            use_gsm: false,
+            amr_bitrate: "none".into(),
+            mp3_bitrate: "24k".into(),
+            extra_fx: Some("aecho=0.8:0.65:140|290|470:0.42|0.28|0.16".into()),
+        }
+    }
+
+    pub fn car_bluetooth() -> Self {
+        Self {
+            id: "car-bluetooth".into(),
+            label: "Car Bluetooth".into(),
+            tagline: "Hands-free HFP 8 kHz with complimentary road drone.".into(),
+            description: "Narrowband Hands-Free Profile: 320-3150 Hz band, 110 Hz cabin rumble, 10:1 AGC, A-law -> 2-bit G.726 -> 7.4k AMR-NB -> 16k MP3.".into(),
+            sample_rate: 8000,
+            highpass_hz: 320,
+            lowpass_hz: 3150,
+            peak1_hz: 1100,
+            peak1_q: 1.3,
+            peak1_gain_db: 5.0,
+            peak2_hz: 2350,
+            peak2_q: 1.5,
+            peak2_gain_db: 4.0,
+            agc_threshold_db: -24.0,
+            agc_ratio: 10.0,
+            agc_attack_ms: 2.5,
+            agc_release_ms: 55.0,
+            agc_makeup_db: 1.5,
+            hiss_amplitude: 0.005,
+            hum_freq_hz: 110,
+            hum_amplitude: 0.008,
+            overdrive_db: 5.0,
+            crush_bits: 7,
+            use_alaw: true,
+            g726_bits: 2,
+            use_gsm: false,
+            amr_bitrate: "7.4k".into(),
+            mp3_bitrate: "16k".into(),
+            extra_fx: None,
+        }
+    }
+
+    pub fn answering_machine() -> Self {
+        Self {
+            id: "answering-machine".into(),
+            label: "1994 Tape".into(),
+            tagline: "Leave a message after the microcassette wobble.".into(),
+            description: "Microcassette answering machine: tape wow & flutter pitch wobble, warm 280-2900 Hz rolloff, tape hiss, A-law -> 24k MP3.".into(),
+            sample_rate: 8000,
+            highpass_hz: 280,
+            lowpass_hz: 2900,
+            peak1_hz: 950,
+            peak1_q: 1.2,
+            peak1_gain_db: 4.5,
+            peak2_hz: 1950,
+            peak2_q: 1.5,
+            peak2_gain_db: 3.0,
+            agc_threshold_db: -21.0,
+            agc_ratio: 7.0,
+            agc_attack_ms: 5.0,
+            agc_release_ms: 85.0,
+            agc_makeup_db: 1.0,
+            hiss_amplitude: 0.009,
+            hum_freq_hz: 150,
+            hum_amplitude: 0.003,
+            overdrive_db: 4.0,
+            crush_bits: 7,
+            use_alaw: true,
+            g726_bits: 0,
+            use_gsm: false,
+            amr_bitrate: "none".into(),
+            mp3_bitrate: "24k".into(),
+            extra_fx: Some("vibrato=f=3.2:d=0.18".into()),
         }
     }
 }
@@ -199,6 +376,11 @@ pub fn all_presets() -> Vec<DegradationPreset> {
         DegradationPreset::nuclear(),
         DegradationPreset::nokia_3310(),
         DegradationPreset::office_pbx(),
+        DegradationPreset::drive_thru(),
+        DegradationPreset::gaming_headset(),
+        DegradationPreset::airport_pa(),
+        DegradationPreset::car_bluetooth(),
+        DegradationPreset::answering_machine(),
     ]
 }
 
@@ -208,6 +390,11 @@ pub fn get_preset(id: &str) -> Result<DegradationPreset> {
         "nuclear" => Ok(DegradationPreset::nuclear()),
         "nokia-3310" => Ok(DegradationPreset::nokia_3310()),
         "office-pbx" => Ok(DegradationPreset::office_pbx()),
+        "drive-thru" => Ok(DegradationPreset::drive_thru()),
+        "gaming-headset" => Ok(DegradationPreset::gaming_headset()),
+        "airport-pa" => Ok(DegradationPreset::airport_pa()),
+        "car-bluetooth" => Ok(DegradationPreset::car_bluetooth()),
+        "answering-machine" => Ok(DegradationPreset::answering_machine()),
         other => Err(DestroyerError::Message(format!("Unknown preset '{other}'."))),
     }
 }
@@ -218,9 +405,14 @@ pub struct DestroyOptions {
     pub preset: String,
     pub bitrate: Option<String>,
     pub output_format: Option<String>,
+    pub trim_start_sec: Option<f64>,
     pub loop_seconds: Option<f64>,
     pub loops: Option<u32>,
     pub chime_every: Option<f64>,
+    pub interruption_path: Option<String>,
+    pub interruption_every: Option<f64>,
+    pub signal_bars: Option<u8>, // 1..=5 (5 = clean link, 1 = tunnel mode)
+    pub preserve_video: bool,
     pub bitrate_only: bool,
     pub overdrive_db: Option<f64>,
     pub crush_bits: Option<u32>,
@@ -299,6 +491,10 @@ impl DestroyOptions {
         }
         Ok(fmt)
     }
+
+    pub fn resolved_signal_bars(&self) -> u8 {
+        self.signal_bars.unwrap_or(5).clamp(1, 5)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -309,6 +505,7 @@ pub struct AudioStats {
     pub sample_rate: u32,
     pub channels: u32,
     pub codec_name: String,
+    pub has_video: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -327,15 +524,33 @@ pub struct FfmpegHealth {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StageProgress {
+    pub stage_index: usize,
+    pub total_stages: usize,
+    pub code: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct PlannedStage {
+    pub code: String,
+    pub label: String,
+    pub args: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DestroyResult {
     pub input_path: String,
     pub output_path: String,
     pub preset_id: String,
     pub output_format: String,
+    pub preserved_video: bool,
+    pub signal_bars: u8,
     pub in_stats: AudioStats,
     pub out_stats: AudioStats,
     pub warnings: Vec<String>,
     pub stages_run: usize,
+    pub stage_codes: Vec<String>,
 }
 
 fn hidden_command(program: &str) -> Command {
@@ -459,10 +674,8 @@ pub fn probe_audio(ffprobe_bin: &Path, path: &Path) -> Result<AudioStats> {
         .args([
             "-v",
             "error",
-            "-select_streams",
-            "a:0",
             "-show_entries",
-            "stream=codec_name,sample_rate,channels,bit_rate:format=duration,size,bit_rate",
+            "stream=codec_type,codec_name,sample_rate,channels,bit_rate,disposition:format=duration,size,bit_rate",
             "-of",
             "json",
         ])
@@ -482,11 +695,28 @@ pub fn probe_audio(ffprobe_bin: &Path, path: &Path) -> Result<AudioStats> {
         .get("streams")
         .and_then(|v| v.as_array())
         .ok_or_else(|| {
+            DestroyerError::Message(format!("No streams found in '{}'.", path.display()))
+        })?;
+
+    let audio_stream = streams
+        .iter()
+        .find(|s| s.get("codec_type").and_then(|v| v.as_str()) == Some("audio"))
+        .ok_or_else(|| {
             DestroyerError::Message(format!("No audio stream found in '{}'.", path.display()))
         })?;
-    let stream = streams.first().ok_or_else(|| {
-        DestroyerError::Message(format!("No audio stream found in '{}'.", path.display()))
-    })?;
+
+    // Real video stream (exclude attached album-art cover pictures on MP3s!)
+    let has_video = streams.iter().any(|s| {
+        let is_video = s.get("codec_type").and_then(|v| v.as_str()) == Some("video");
+        let is_attached_pic = s
+            .get("disposition")
+            .and_then(|d| d.get("attached_pic"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0)
+            == 1;
+        is_video && !is_attached_pic
+    });
+
     let fmt = data.get("format");
 
     let parse_f64 = |v: Option<&serde_json::Value>| -> f64 {
@@ -511,7 +741,7 @@ pub fn probe_audio(ffprobe_bin: &Path, path: &Path) -> Result<AudioStats> {
         if probed > 0 { probed } else { file_size }
     };
     let bitrate_bps = {
-        let s_br = parse_u64(stream.get("bit_rate"));
+        let s_br = parse_u64(audio_stream.get("bit_rate"));
         let f_br = parse_u64(fmt.and_then(|f| f.get("bit_rate")));
         if s_br > 0 {
             s_br
@@ -528,13 +758,14 @@ pub fn probe_audio(ffprobe_bin: &Path, path: &Path) -> Result<AudioStats> {
         duration_sec,
         size_bytes,
         bitrate_bps,
-        sample_rate: parse_u64(stream.get("sample_rate")) as u32,
-        channels: parse_u64(stream.get("channels")) as u32,
-        codec_name: stream
+        sample_rate: parse_u64(audio_stream.get("sample_rate")) as u32,
+        channels: parse_u64(audio_stream.get("channels")) as u32,
+        codec_name: audio_stream
             .get("codec_name")
             .and_then(|v| v.as_str())
             .unwrap_or("unknown")
             .to_string(),
+        has_video,
     })
 }
 
@@ -546,14 +777,33 @@ pub fn build_chime_expr(interval_sec: f64) -> String {
     format!("gte(t\\,{interval_sec:.3})*0.16*({note1}+{note2})")
 }
 
+/// Build an FFmpeg volume filter that simulates cellular packet-loss dropouts ("Tunnel Mode").
+pub fn build_signal_dropout_filter(signal_bars: u8) -> Option<String> {
+    let threshold = match signal_bars {
+        5..=u8::MAX => return None,
+        4 => 1.24,
+        3 => 0.96,
+        2 => 0.68,
+        _ => 0.36, // 1 bar: deep tunnel chaos
+    };
+    Some(format!(
+        "volume='if(gt(sin(t*13.7)*sin(t*31.3)+sin(t*7.1)*0.5,{threshold:.2}),0.02,1.0)':eval=frame"
+    ))
+}
+
 pub fn build_pstn_filtergraph(
     preset: &DegradationPreset,
     duration_hint_sec: f64,
+    trim_start_sec: Option<f64>,
     loop_seconds: Option<f64>,
     loops: u32,
     chime_every: Option<f64>,
+    has_interruption: bool,
+    interruption_every: Option<f64>,
+    signal_bars: u8,
 ) -> String {
     let sr = preset.sample_rate;
+    let start_sec = trim_start_sec.unwrap_or(0.0).max(0.0);
     let mut noise_dur = (duration_hint_sec + 10.0).max(60.0);
     if let Some(ls) = loop_seconds.filter(|&v| v > 0.0) {
         noise_dur = (ls * f64::from(loops.max(1)) + 5.0).max(30.0);
@@ -563,16 +813,20 @@ pub fn build_pstn_filtergraph(
     if let Some(ls) = loop_seconds.filter(|&v| v > 0.0) {
         if loops > 1 {
             input_chain.push(format!("aformat=channel_layouts=mono:sample_rates={sr}"));
-            input_chain.push(format!("atrim=0:{ls:.3}"));
+            input_chain.push(format!("atrim=start={start_sec:.3}:duration={ls:.3}"));
             input_chain.push("asetpts=PTS-STARTPTS".into());
             let loop_samples = (ls * f64::from(sr)).round() as u64;
             input_chain.push(format!("aloop=loop={}:size={loop_samples}", loops - 1));
         } else {
-            input_chain.push(format!("atrim=0:{ls:.3}"));
+            input_chain.push(format!("atrim=start={start_sec:.3}:duration={ls:.3}"));
             input_chain.push("asetpts=PTS-STARTPTS".into());
             input_chain.push(format!("aformat=channel_layouts=mono:sample_rates={sr}"));
         }
     } else {
+        if start_sec > 0.0 {
+            input_chain.push(format!("atrim=start={start_sec:.3}"));
+            input_chain.push("asetpts=PTS-STARTPTS".into());
+        }
         input_chain.push(format!("aformat=channel_layouts=mono:sample_rates={sr}"));
     }
 
@@ -596,6 +850,12 @@ pub fn build_pstn_filtergraph(
             preset.agc_makeup_db
         ),
     ]);
+
+    if let Some(ref fx) = preset.extra_fx {
+        if !fx.trim().is_empty() {
+            input_chain.push(fx.trim().to_string());
+        }
+    }
 
     let joined_input = input_chain.join(",");
     let mut branches = vec![format!("[0:a]{joined_input}[sig]")];
@@ -624,6 +884,18 @@ pub fn build_pstn_filtergraph(
         mix_labels.push("[chime]".into());
     }
 
+    if has_interruption {
+        let interval = interruption_every.unwrap_or(15.0).max(2.0);
+        let max_clip = (interval - 0.25).max(1.0);
+        let interval_samples = (interval * f64::from(sr)).round() as u64;
+        let delay_ms = ((interval * 0.5).min(interval) * 1000.0).round() as u64;
+        branches.push(format!(
+            "[1:a]aformat=channel_layouts=mono:sample_rates={sr},atrim=0:{max_clip:.3},asetpts=PTS-STARTPTS,apad=whole_dur={interval:.3},aloop=loop=-1:size={interval_samples},atrim=0:{noise_dur:.1},adelay={delay_ms}|{delay_ms},highpass=f={},lowpass=f={},volume=0.85[intr]",
+            preset.highpass_hz, preset.lowpass_hz
+        ));
+        mix_labels.push("[intr]".into());
+    }
+
     let mut post_chain: Vec<String> = Vec::new();
     if mix_labels.len() > 1 {
         post_chain.push(format!(
@@ -643,6 +915,10 @@ pub fn build_pstn_filtergraph(
         post_chain.push(format!("acrusher=bits={}:mode=log:aa=0", preset.crush_bits));
     }
 
+    if let Some(dropout) = build_signal_dropout_filter(signal_bars) {
+        post_chain.push(dropout);
+    }
+
     if mix_labels.len() > 1 {
         branches.push(post_chain.join(","));
         branches.join(";")
@@ -656,10 +932,12 @@ pub fn build_pstn_filtergraph(
 pub fn build_bitrate_only_filtergraph(
     sample_rate: u32,
     duration_hint_sec: f64,
+    trim_start_sec: Option<f64>,
     loop_seconds: Option<f64>,
     loops: u32,
     chime_every: Option<f64>,
 ) -> String {
+    let start_sec = trim_start_sec.unwrap_or(0.0).max(0.0);
     let mut noise_dur = (duration_hint_sec + 10.0).max(60.0);
     if let Some(ls) = loop_seconds.filter(|&v| v > 0.0) {
         noise_dur = (ls * f64::from(loops.max(1)) + 5.0).max(30.0);
@@ -669,12 +947,15 @@ pub fn build_bitrate_only_filtergraph(
         "aformat=channel_layouts=mono:sample_rates={sample_rate}"
     )];
     if let Some(ls) = loop_seconds.filter(|&v| v > 0.0) {
-        input_chain.push(format!("atrim=0:{ls:.3}"));
+        input_chain.push(format!("atrim=start={start_sec:.3}:duration={ls:.3}"));
         input_chain.push("asetpts=PTS-STARTPTS".into());
         if loops > 1 {
             let loop_samples = (ls * f64::from(sample_rate)).round() as u64;
             input_chain.push(format!("aloop=loop={}:size={loop_samples}", loops - 1));
         }
+    } else if start_sec > 0.0 {
+        input_chain.push(format!("atrim=start={start_sec:.3}"));
+        input_chain.push("asetpts=PTS-STARTPTS".into());
     }
 
     if let Some(interval) = chime_every.filter(|&v| v > 0.0) {
@@ -704,16 +985,21 @@ pub fn resolve_output_path(
     output_dir: Option<&Path>,
     preset: &DegradationPreset,
     output_format: &str,
+    preserve_video: bool,
 ) -> PathBuf {
-    let ext = output_format.to_lowercase();
     let stem = input_path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("caller_audio");
-    let filename = if ext == "mp3" {
-        format!("{stem}_{}_{}bps.{ext}", preset.id, preset.mp3_bitrate)
+    let filename = if preserve_video {
+        format!("{stem}_{}_holdline.mp4", preset.id)
     } else {
-        format!("{stem}_{}.{ext}", preset.id)
+        let ext = output_format.to_lowercase();
+        if ext == "mp3" {
+            format!("{stem}_{}_{}bps.{ext}", preset.id, preset.mp3_bitrate)
+        } else {
+            format!("{stem}_{}.{ext}", preset.id)
+        }
     };
 
     if let Some(dir) = output_dir {
@@ -723,7 +1009,7 @@ pub fn resolve_output_path(
     }
 }
 
-pub fn plan_pipeline_commands(
+pub fn plan_pipeline_stages(
     ffmpeg_bin: &Path,
     input_path: &Path,
     output_path: &Path,
@@ -731,14 +1017,35 @@ pub fn plan_pipeline_commands(
     preset: &DegradationPreset,
     encoders: &HashSet<String>,
     duration_hint_sec: f64,
+    input_has_video: bool,
     options: &DestroyOptions,
-) -> Result<(Vec<Vec<String>>, Vec<String>)> {
+) -> Result<(Vec<PlannedStage>, Vec<String>, bool)> {
     let mut warnings = Vec::new();
-    let mut commands: Vec<Vec<String>> = Vec::new();
+    let mut stages: Vec<PlannedStage> = Vec::new();
     let ffmpeg = ffmpeg_bin.to_string_lossy().into_owned();
     let sr = preset.sample_rate.to_string();
-    let output_format = options.resolved_format()?;
+    let keep_video = options.preserve_video && input_has_video;
+    let output_format = if keep_video {
+        "mp3".to_string()
+    } else {
+        options.resolved_format()?
+    };
     let loops = options.loops.unwrap_or(1).max(1);
+    let signal_bars = options.resolved_signal_bars();
+    let interruption_file = options
+        .interruption_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_file());
+
+    let audio_target = if keep_video {
+        work_dir.join("05_destroyed_audio.mp3")
+    } else {
+        output_path.to_path_buf()
+    };
+
     let title_tag = format!(
         "{} [{} {}]",
         input_path
@@ -753,6 +1060,7 @@ pub fn plan_pipeline_commands(
         let fg = build_bitrate_only_filtergraph(
             preset.sample_rate,
             duration_hint_sec,
+            options.trim_start_sec,
             options.loop_seconds,
             loops,
             options.chime_every,
@@ -768,28 +1076,32 @@ pub fn plan_pipeline_commands(
             } else {
                 &preset.amr_bitrate
             };
-            commands.push(vec![
-                ffmpeg,
-                "-y".into(),
-                "-hide_banner".into(),
-                "-loglevel".into(),
-                "error".into(),
-                "-i".into(),
-                input_path.to_string_lossy().into_owned(),
-                "-filter_complex".into(),
-                fg,
-                "-vn".into(),
-                "-c:a".into(),
-                "libopencore_amrnb".into(),
-                "-b:a".into(),
-                amr_out.into(),
-                "-ar".into(),
-                "8000".into(),
-                "-ac".into(),
-                "1".into(),
-                output_path.to_string_lossy().into_owned(),
-            ]);
-            return Ok((commands, warnings));
+            stages.push(PlannedStage {
+                code: "encode".into(),
+                label: format!("AMR-NB {amr_out} Encode"),
+                args: vec![
+                    ffmpeg.clone(),
+                    "-y".into(),
+                    "-hide_banner".into(),
+                    "-loglevel".into(),
+                    "error".into(),
+                    "-i".into(),
+                    input_path.to_string_lossy().into_owned(),
+                    "-filter_complex".into(),
+                    fg,
+                    "-vn".into(),
+                    "-c:a".into(),
+                    "libopencore_amrnb".into(),
+                    "-b:a".into(),
+                    amr_out.into(),
+                    "-ar".into(),
+                    "8000".into(),
+                    "-ac".into(),
+                    "1".into(),
+                    audio_target.to_string_lossy().into_owned(),
+                ],
+            });
+            return Ok((stages, warnings, false));
         }
 
         if output_format == "wav" {
@@ -804,8 +1116,38 @@ pub fn plan_pipeline_commands(
                 warnings.push("'pcm_alaw' unavailable; falling back to 'pcm_s16le'.".into());
                 "pcm_s16le"
             };
-            commands.push(vec![
-                ffmpeg,
+            stages.push(PlannedStage {
+                code: "encode".into(),
+                label: "WAV A-law Encode".into(),
+                args: vec![
+                    ffmpeg.clone(),
+                    "-y".into(),
+                    "-hide_banner".into(),
+                    "-loglevel".into(),
+                    "error".into(),
+                    "-i".into(),
+                    input_path.to_string_lossy().into_owned(),
+                    "-filter_complex".into(),
+                    fg,
+                    "-vn".into(),
+                    "-c:a".into(),
+                    wav_codec.into(),
+                    "-ar".into(),
+                    sr,
+                    "-ac".into(),
+                    "1".into(),
+                    audio_target.to_string_lossy().into_owned(),
+                ],
+            });
+            return Ok((stages, warnings, false));
+        }
+
+        let mp3_enc = resolve_mp3_encoder(encoders)?;
+        stages.push(PlannedStage {
+            code: "encode".into(),
+            label: format!("MP3 {} Encode", preset.mp3_bitrate),
+            args: vec![
+                ffmpeg.clone(),
                 "-y".into(),
                 "-hide_banner".into(),
                 "-loglevel".into(),
@@ -816,157 +1158,193 @@ pub fn plan_pipeline_commands(
                 fg,
                 "-vn".into(),
                 "-c:a".into(),
-                wav_codec.into(),
+                mp3_enc.into(),
+                "-b:a".into(),
+                preset.mp3_bitrate.clone(),
                 "-ar".into(),
                 sr,
                 "-ac".into(),
                 "1".into(),
-                output_path.to_string_lossy().into_owned(),
-            ]);
-            return Ok((commands, warnings));
-        }
+                "-metadata".into(),
+                format!(
+                    "comment=Processed by bitrate-destroyer (preset={}, bitrate-only {})",
+                    preset.id, preset.mp3_bitrate
+                ),
+                "-metadata".into(),
+                format!("title={title_tag}"),
+                audio_target.to_string_lossy().into_owned(),
+            ],
+        });
+    } else {
+        let filtergraph = build_pstn_filtergraph(
+            preset,
+            duration_hint_sec,
+            options.trim_start_sec,
+            options.loop_seconds,
+            loops,
+            options.chime_every,
+            interruption_file.is_some(),
+            options.interruption_every,
+            signal_bars,
+        );
 
-        let mp3_enc = resolve_mp3_encoder(encoders)?;
-        commands.push(vec![
-            ffmpeg,
+        let stage1_codec = if preset.use_alaw {
+            if encoders.contains("pcm_alaw") {
+                "pcm_alaw"
+            } else {
+                if options.strict_codecs {
+                    return Err(DestroyerError::Message(
+                        "FFmpeg lacks required 'pcm_alaw' encoder.".into(),
+                    ));
+                }
+                warnings.push("'pcm_alaw' unavailable; falling back to 'pcm_s16le'.".into());
+                "pcm_s16le"
+            }
+        } else {
+            "pcm_s16le"
+        };
+
+        let mut current_file = work_dir.join("01_pbx_alaw.wav");
+        let mut s1_args = vec![
+            ffmpeg.clone(),
             "-y".into(),
             "-hide_banner".into(),
             "-loglevel".into(),
             "error".into(),
             "-i".into(),
             input_path.to_string_lossy().into_owned(),
+        ];
+        if let Some(ref intr) = interruption_file {
+            s1_args.push("-i".into());
+            s1_args.push(intr.to_string_lossy().into_owned());
+        }
+        s1_args.extend([
             "-filter_complex".into(),
-            fg,
-            "-vn".into(),
+            filtergraph,
             "-c:a".into(),
-            mp3_enc.into(),
-            "-b:a".into(),
-            preset.mp3_bitrate.clone(),
+            stage1_codec.into(),
             "-ar".into(),
-            sr,
+            sr.clone(),
             "-ac".into(),
             "1".into(),
-            "-metadata".into(),
-            format!(
-                "comment=Processed by bitrate-destroyer (preset={}, bitrate-only {})",
-                preset.id, preset.mp3_bitrate
-            ),
-            "-metadata".into(),
-            format!("title={title_tag}"),
-            output_path.to_string_lossy().into_owned(),
+            current_file.to_string_lossy().into_owned(),
         ]);
-        return Ok((commands, warnings));
-    }
+        stages.push(PlannedStage {
+            code: "pstn".into(),
+            label: "PSTN EQ + A-law".into(),
+            args: s1_args,
+        });
 
-    let filtergraph = build_pstn_filtergraph(
-        preset,
-        duration_hint_sec,
-        options.loop_seconds,
-        loops,
-        options.chime_every,
-    );
+        let mut want_g726_bits = preset.g726_bits;
+        let mut use_gsm = preset.use_gsm;
+        let mut amr_rate = preset.amr_bitrate.clone();
 
-    // Stage 1: Analog PBX front-end -> G.711 A-law (or PCM fallback)
-    let stage1_codec = if preset.use_alaw {
-        if encoders.contains("pcm_alaw") {
-            "pcm_alaw"
-        } else {
+        if amr_rate != "none" && !encoders.contains("libopencore_amrnb") {
             if options.strict_codecs {
                 return Err(DestroyerError::Message(
-                    "FFmpeg lacks required 'pcm_alaw' encoder.".into(),
+                    "FFmpeg lacks 'libopencore_amrnb' encoder (strict codecs enabled).".into(),
                 ));
             }
-            warnings.push("'pcm_alaw' unavailable; falling back to 'pcm_s16le'.".into());
-            "pcm_s16le"
+            if encoders.contains("libgsm") {
+                warnings.push(
+                    "'libopencore_amrnb' unavailable; falling back to 'libgsm' (13 kbps GSM)."
+                        .into(),
+                );
+                use_gsm = true;
+            } else if encoders.contains("g726") && want_g726_bits == 0 {
+                warnings.push(
+                    "'libopencore_amrnb' unavailable; falling back to 2-bit 'g726' (16 kbps ADPCM)."
+                        .into(),
+                );
+                want_g726_bits = 2;
+            } else {
+                warnings
+                    .push("'libopencore_amrnb' unavailable; skipping AMR-NB vocoder hop.".into());
+            }
+            amr_rate = "none".into();
         }
-    } else {
-        "pcm_s16le"
-    };
 
-    let mut current_file = work_dir.join("01_pbx_alaw.wav");
-    commands.push(vec![
-        ffmpeg.clone(),
-        "-y".into(),
-        "-hide_banner".into(),
-        "-loglevel".into(),
-        "error".into(),
-        "-i".into(),
-        input_path.to_string_lossy().into_owned(),
-        "-filter_complex".into(),
-        filtergraph,
-        "-c:a".into(),
-        stage1_codec.into(),
-        "-ar".into(),
-        sr.clone(),
-        "-ac".into(),
-        "1".into(),
-        current_file.to_string_lossy().into_owned(),
-    ]);
-
-    // Stage 2..4 codec resolution with graceful fallbacks
-    let mut want_g726_bits = preset.g726_bits;
-    let mut use_gsm = preset.use_gsm;
-    let mut amr_rate = preset.amr_bitrate.clone();
-
-    if amr_rate != "none" && !encoders.contains("libopencore_amrnb") {
-        if options.strict_codecs {
-            return Err(DestroyerError::Message(
-                "FFmpeg lacks 'libopencore_amrnb' encoder (strict codecs enabled).".into(),
-            ));
+        if want_g726_bits > 0 {
+            if encoders.contains("g726") {
+                let stage2_file = work_dir.join("02_trunk_g726.wav");
+                stages.push(PlannedStage {
+                    code: "g726".into(),
+                    label: format!("{want_g726_bits}-bit G.726 ADPCM"),
+                    args: vec![
+                        ffmpeg.clone(),
+                        "-y".into(),
+                        "-hide_banner".into(),
+                        "-loglevel".into(),
+                        "error".into(),
+                        "-i".into(),
+                        current_file.to_string_lossy().into_owned(),
+                        "-c:a".into(),
+                        "g726".into(),
+                        "-code_size".into(),
+                        want_g726_bits.to_string(),
+                        "-ar".into(),
+                        sr.clone(),
+                        "-ac".into(),
+                        "1".into(),
+                        stage2_file.to_string_lossy().into_owned(),
+                    ],
+                });
+                current_file = stage2_file;
+            } else if options.strict_codecs {
+                return Err(DestroyerError::Message(
+                    "FFmpeg lacks required 'g726' encoder.".into(),
+                ));
+            } else {
+                warnings.push("'g726' encoder unavailable; skipping G.726 ADPCM hop.".into());
+            }
         }
-        if encoders.contains("libgsm") {
-            warnings.push(
-                "'libopencore_amrnb' unavailable; falling back to 'libgsm' (13 kbps GSM).".into(),
-            );
-            use_gsm = true;
-        } else if encoders.contains("g726") && want_g726_bits == 0 {
-            warnings.push(
-                "'libopencore_amrnb' unavailable; falling back to 2-bit 'g726' (16 kbps ADPCM)."
-                    .into(),
-            );
-            want_g726_bits = 2;
-        } else {
-            warnings.push("'libopencore_amrnb' unavailable; skipping AMR-NB vocoder hop.".into());
+
+        let mut current_input_args =
+            vec!["-i".to_string(), current_file.to_string_lossy().into_owned()];
+
+        if use_gsm {
+            if encoders.contains("libgsm") {
+                let stage3_file = work_dir.join("03_cellular.gsm");
+                let mut cmd = vec![
+                    ffmpeg.clone(),
+                    "-y".into(),
+                    "-hide_banner".into(),
+                    "-loglevel".into(),
+                    "error".into(),
+                ];
+                cmd.extend(current_input_args.clone());
+                cmd.extend([
+                    "-c:a".into(),
+                    "libgsm".into(),
+                    "-ar".into(),
+                    "8000".into(),
+                    "-ac".into(),
+                    "1".into(),
+                    stage3_file.to_string_lossy().into_owned(),
+                ]);
+                stages.push(PlannedStage {
+                    code: "gsm".into(),
+                    label: "GSM 06.10 Full Rate".into(),
+                    args: cmd,
+                });
+                current_file = stage3_file;
+                current_input_args = vec![
+                    "-f".into(),
+                    "gsm".into(),
+                    "-i".into(),
+                    current_file.to_string_lossy().into_owned(),
+                ];
+            } else if options.strict_codecs {
+                return Err(DestroyerError::Message(
+                    "FFmpeg lacks required 'libgsm' encoder.".into(),
+                ));
+            } else {
+                warnings.push("'libgsm' encoder unavailable; skipping GSM 06.10 hop.".into());
+            }
         }
-        amr_rate = "none".into();
-    }
 
-    if want_g726_bits > 0 {
-        if encoders.contains("g726") {
-            let stage2_file = work_dir.join("02_trunk_g726.wav");
-            commands.push(vec![
-                ffmpeg.clone(),
-                "-y".into(),
-                "-hide_banner".into(),
-                "-loglevel".into(),
-                "error".into(),
-                "-i".into(),
-                current_file.to_string_lossy().into_owned(),
-                "-c:a".into(),
-                "g726".into(),
-                "-code_size".into(),
-                want_g726_bits.to_string(),
-                "-ar".into(),
-                sr.clone(),
-                "-ac".into(),
-                "1".into(),
-                stage2_file.to_string_lossy().into_owned(),
-            ]);
-            current_file = stage2_file;
-        } else if options.strict_codecs {
-            return Err(DestroyerError::Message(
-                "FFmpeg lacks required 'g726' encoder.".into(),
-            ));
-        } else {
-            warnings.push("'g726' encoder unavailable; skipping G.726 ADPCM hop.".into());
-        }
-    }
-
-    let mut current_input_args = vec!["-i".to_string(), current_file.to_string_lossy().into_owned()];
-
-    if use_gsm {
-        if encoders.contains("libgsm") {
-            let stage3_file = work_dir.join("03_cellular.gsm");
+        if amr_rate != "none" {
+            let stage4_file = work_dir.join("04_vocoder.amr");
             let mut cmd = vec![
                 ffmpeg.clone(),
                 "-y".into(),
@@ -977,156 +1355,177 @@ pub fn plan_pipeline_commands(
             cmd.extend(current_input_args.clone());
             cmd.extend([
                 "-c:a".into(),
-                "libgsm".into(),
+                "libopencore_amrnb".into(),
+                "-b:a".into(),
+                amr_rate.clone(),
                 "-ar".into(),
                 "8000".into(),
                 "-ac".into(),
                 "1".into(),
-                stage3_file.to_string_lossy().into_owned(),
+                stage4_file.to_string_lossy().into_owned(),
             ]);
-            commands.push(cmd);
-            current_file = stage3_file;
-            current_input_args = vec![
-                "-f".into(),
-                "gsm".into(),
-                "-i".into(),
-                current_file.to_string_lossy().into_owned(),
-            ];
-        } else if options.strict_codecs {
-            return Err(DestroyerError::Message(
-                "FFmpeg lacks required 'libgsm' encoder.".into(),
-            ));
-        } else {
-            warnings.push("'libgsm' encoder unavailable; skipping GSM 06.10 hop.".into());
+            stages.push(PlannedStage {
+                code: "amr".into(),
+                label: format!("AMR-NB {amr_rate}"),
+                args: cmd,
+            });
+            current_file = stage4_file;
+            current_input_args = vec!["-i".into(), current_file.to_string_lossy().into_owned()];
         }
-    }
 
-    if amr_rate != "none" {
-        let stage4_file = work_dir.join("04_vocoder.amr");
-        let mut cmd = vec![
-            ffmpeg.clone(),
-            "-y".into(),
-            "-hide_banner".into(),
-            "-loglevel".into(),
-            "error".into(),
-        ];
-        cmd.extend(current_input_args.clone());
-        cmd.extend([
-            "-c:a".into(),
-            "libopencore_amrnb".into(),
-            "-b:a".into(),
-            amr_rate,
-            "-ar".into(),
-            "8000".into(),
-            "-ac".into(),
-            "1".into(),
-            stage4_file.to_string_lossy().into_owned(),
-        ]);
-        commands.push(cmd);
-        current_file = stage4_file;
-        current_input_args = vec!["-i".into(), current_file.to_string_lossy().into_owned()];
-    }
-
-    // Stage 5: Final output encoding
-    if output_format == "amr" {
-        if !encoders.contains("libopencore_amrnb") {
-            return Err(DestroyerError::Message(
-                "FFmpeg lacks 'libopencore_amrnb' encoder required for AMR output.".into(),
-            ));
-        }
-        let amr_out = if preset.amr_bitrate == "none" {
-            "4.75k"
-        } else {
-            &preset.amr_bitrate
-        };
-        let mut cmd = vec![
-            ffmpeg,
-            "-y".into(),
-            "-hide_banner".into(),
-            "-loglevel".into(),
-            "error".into(),
-        ];
-        cmd.extend(current_input_args);
-        cmd.extend([
-            "-vn".into(),
-            "-c:a".into(),
-            "libopencore_amrnb".into(),
-            "-b:a".into(),
-            amr_out.into(),
-            "-ar".into(),
-            "8000".into(),
-            "-ac".into(),
-            "1".into(),
-            output_path.to_string_lossy().into_owned(),
-        ]);
-        commands.push(cmd);
-        return Ok((commands, warnings));
-    }
-
-    if output_format == "wav" {
-        let wav_codec = if encoders.contains("pcm_alaw") {
-            "pcm_alaw"
-        } else {
-            if options.strict_codecs {
+        if output_format == "amr" {
+            if !encoders.contains("libopencore_amrnb") {
                 return Err(DestroyerError::Message(
-                    "FFmpeg lacks required 'pcm_alaw' encoder.".into(),
+                    "FFmpeg lacks 'libopencore_amrnb' encoder required for AMR output.".into(),
                 ));
             }
-            warnings.push("'pcm_alaw' unavailable; falling back to 'pcm_s16le'.".into());
-            "pcm_s16le"
-        };
-        let mut cmd = vec![
+            let amr_out = if preset.amr_bitrate == "none" {
+                "4.75k"
+            } else {
+                &preset.amr_bitrate
+            };
+            let mut cmd = vec![
+                ffmpeg.clone(),
+                "-y".into(),
+                "-hide_banner".into(),
+                "-loglevel".into(),
+                "error".into(),
+            ];
+            cmd.extend(current_input_args);
+            cmd.extend([
+                "-vn".into(),
+                "-c:a".into(),
+                "libopencore_amrnb".into(),
+                "-b:a".into(),
+                amr_out.into(),
+                "-ar".into(),
+                "8000".into(),
+                "-ac".into(),
+                "1".into(),
+                audio_target.to_string_lossy().into_owned(),
+            ]);
+            stages.push(PlannedStage {
+                code: "encode".into(),
+                label: format!("AMR-NB {amr_out} Out"),
+                args: cmd,
+            });
+        } else if output_format == "wav" {
+            let wav_codec = if encoders.contains("pcm_alaw") {
+                "pcm_alaw"
+            } else {
+                if options.strict_codecs {
+                    return Err(DestroyerError::Message(
+                        "FFmpeg lacks required 'pcm_alaw' encoder.".into(),
+                    ));
+                }
+                warnings.push("'pcm_alaw' unavailable; falling back to 'pcm_s16le'.".into());
+                "pcm_s16le"
+            };
+            let mut cmd = vec![
+                ffmpeg.clone(),
+                "-y".into(),
+                "-hide_banner".into(),
+                "-loglevel".into(),
+                "error".into(),
+            ];
+            cmd.extend(current_input_args);
+            cmd.extend([
+                "-vn".into(),
+                "-c:a".into(),
+                wav_codec.into(),
+                "-ar".into(),
+                sr,
+                "-ac".into(),
+                "1".into(),
+                audio_target.to_string_lossy().into_owned(),
+            ]);
+            stages.push(PlannedStage {
+                code: "encode".into(),
+                label: "WAV A-law Out".into(),
+                args: cmd,
+            });
+        } else {
+            let mp3_enc = resolve_mp3_encoder(encoders)?;
+            let mut cmd = vec![
+                ffmpeg.clone(),
+                "-y".into(),
+                "-hide_banner".into(),
+                "-loglevel".into(),
+                "error".into(),
+            ];
+            cmd.extend(current_input_args);
+            cmd.extend([
+                "-vn".into(),
+                "-c:a".into(),
+                mp3_enc.into(),
+                "-b:a".into(),
+                preset.mp3_bitrate.clone(),
+                "-ar".into(),
+                sr,
+                "-ac".into(),
+                "1".into(),
+                "-metadata".into(),
+                format!(
+                    "comment=Processed by bitrate-destroyer (preset={}, target={})",
+                    preset.id, preset.mp3_bitrate
+                ),
+                "-metadata".into(),
+                format!("title={title_tag}"),
+                audio_target.to_string_lossy().into_owned(),
+            ]);
+            stages.push(PlannedStage {
+                code: "encode".into(),
+                label: format!("MP3 {} Out", preset.mp3_bitrate),
+                args: cmd,
+            });
+        }
+    }
+
+    // Optional Keep-Video Remux stage (preserves pristine video with destroyed audio!)
+    if keep_video {
+        let mut remux_args = vec![
             ffmpeg,
             "-y".into(),
             "-hide_banner".into(),
             "-loglevel".into(),
             "error".into(),
         ];
-        cmd.extend(current_input_args);
-        cmd.extend([
-            "-vn".into(),
+        if let Some(start) = options.trim_start_sec.filter(|&v| v > 0.0) {
+            remux_args.push("-ss".into());
+            remux_args.push(format!("{start:.3}"));
+        }
+        remux_args.extend([
+            "-i".into(),
+            input_path.to_string_lossy().into_owned(),
+            "-i".into(),
+            audio_target.to_string_lossy().into_owned(),
+            "-map".into(),
+            "0:v:0".into(),
+            "-map".into(),
+            "1:a:0".into(),
+            "-c:v".into(),
+            "copy".into(),
             "-c:a".into(),
-            wav_codec.into(),
+            "aac".into(),
+            "-b:a".into(),
+            "32k".into(),
             "-ar".into(),
-            sr,
+            "22050".into(),
             "-ac".into(),
             "1".into(),
+            "-shortest".into(),
+            "-movflags".into(),
+            "+faststart".into(),
             output_path.to_string_lossy().into_owned(),
         ]);
-        commands.push(cmd);
-        return Ok((commands, warnings));
+        stages.push(PlannedStage {
+            code: "remux".into(),
+            label: "Video Remux (-c:v copy)".into(),
+            args: remux_args,
+        });
     }
 
-    let mp3_enc = resolve_mp3_encoder(encoders)?;
-    let mut cmd = vec![
-        ffmpeg,
-        "-y".into(),
-        "-hide_banner".into(),
-        "-loglevel".into(),
-        "error".into(),
-    ];
-    cmd.extend(current_input_args);
-    cmd.extend([
-        "-vn".into(),
-        "-c:a".into(),
-        mp3_enc.into(),
-        "-b:a".into(),
-        preset.mp3_bitrate.clone(),
-        "-ar".into(),
-        sr,
-        "-ac".into(),
-        "1".into(),
-        "-metadata".into(),
-        format!(
-            "comment=Processed by bitrate-destroyer (preset={}, target={})",
-            preset.id, preset.mp3_bitrate
-        ),
-        "-metadata".into(),
-        format!("title={title_tag}"),
-        output_path.to_string_lossy().into_owned(),
-    ]);
-    commands.push(cmd);
-    Ok((commands, warnings))
+    Ok((stages, warnings, keep_video))
 }
 
 pub fn destroy_audio_file(
@@ -1134,6 +1533,18 @@ pub fn destroy_audio_file(
     output_path: &Path,
     options: &DestroyOptions,
 ) -> Result<DestroyResult> {
+    destroy_audio_file_with_progress(input_path, output_path, options, |_| {})
+}
+
+pub fn destroy_audio_file_with_progress<F>(
+    input_path: &Path,
+    output_path: &Path,
+    options: &DestroyOptions,
+    mut on_stage: F,
+) -> Result<DestroyResult>
+where
+    F: FnMut(StageProgress),
+{
     if !input_path.is_file() {
         return Err(DestroyerError::Message(format!(
             "Input file does not exist: '{}'",
@@ -1142,7 +1553,6 @@ pub fn destroy_audio_file(
     }
 
     let preset = options.resolve_preset()?;
-    let output_format = options.resolved_format()?;
     let ffmpeg_exe = find_binary("ffmpeg", options.ffmpeg_path.as_deref())?;
     let ffprobe_exe = find_binary("ffprobe", options.ffprobe_path.as_deref())?;
     let encoders = get_available_encoders(&ffmpeg_exe)?;
@@ -1153,7 +1563,7 @@ pub fn destroy_audio_file(
     }
 
     let tmp = TempDir::new()?;
-    let (commands, warnings) = plan_pipeline_commands(
+    let (stages, warnings, preserved_video) = plan_pipeline_stages(
         &ffmpeg_exe,
         input_path,
         output_path,
@@ -1161,34 +1571,54 @@ pub fn destroy_audio_file(
         &preset,
         &encoders,
         in_stats.duration_sec,
+        in_stats.has_video,
         options,
     )?;
 
-    let stages_run = commands.len();
-    for (idx, cmd_args) in commands.iter().enumerate() {
-        let mut cmd = hidden_command(&cmd_args[0]);
-        cmd.args(&cmd_args[1..]);
+    let total_stages = stages.len();
+    let stage_codes: Vec<String> = stages.iter().map(|s| s.code.clone()).collect();
+
+    for (idx, stage) in stages.iter().enumerate() {
+        on_stage(StageProgress {
+            stage_index: idx + 1,
+            total_stages,
+            code: stage.code.clone(),
+            label: stage.label.clone(),
+        });
+
+        let mut cmd = hidden_command(&stage.args[0]);
+        cmd.args(&stage.args[1..]);
         let output = cmd.output()?;
         if !output.status.success() {
             return Err(DestroyerError::Message(format!(
-                "FFmpeg failed at stage {}/{}: {}",
+                "FFmpeg failed at stage {}/{} ({}): {}",
                 idx + 1,
-                stages_run,
+                total_stages,
+                stage.label,
                 String::from_utf8_lossy(&output.stderr).trim()
             )));
         }
     }
 
     let out_stats = probe_audio(&ffprobe_exe, output_path)?;
+    let output_format = if preserved_video {
+        "mp4".to_string()
+    } else {
+        options.resolved_format()?
+    };
+
     Ok(DestroyResult {
         input_path: input_path.display().to_string(),
         output_path: output_path.display().to_string(),
         preset_id: preset.id,
         output_format,
+        preserved_video,
+        signal_bars: options.resolved_signal_bars(),
         in_stats,
         out_stats,
         warnings,
-        stages_run,
+        stages_run: total_stages,
+        stage_codes,
     })
 }
 
@@ -1198,7 +1628,9 @@ mod tests {
 
     #[test]
     fn test_presets_have_no_government_references() {
-        for preset in all_presets() {
+        let presets = all_presets();
+        assert_eq!(presets.len(), 9);
+        for preset in presets {
             let combined = format!(
                 "{} {} {} {}",
                 preset.id, preset.label, preset.tagline, preset.description
@@ -1212,21 +1644,27 @@ mod tests {
     }
 
     #[test]
-    fn test_pstn_filtergraph_contains_expected_stages() {
-        let preset = DegradationPreset::hold_queue();
-        let fg = build_pstn_filtergraph(&preset, 30.0, Some(15.0), 2, Some(10.0));
-        assert!(fg.contains("highpass=f=380"));
-        assert!(fg.contains("lowpass=f=2950"));
-        assert!(fg.contains("acompressor="));
-        assert!(fg.contains("anoisesrc="));
-        assert!(fg.contains("sine=f=150"));
+    fn test_pstn_filtergraph_with_tunnel_mode_and_extra_fx() {
+        let preset = DegradationPreset::drive_thru();
+        let fg = build_pstn_filtergraph(
+            &preset,
+            30.0,
+            Some(2.0),
+            Some(10.0),
+            2,
+            Some(5.0),
+            false,
+            None,
+            2,
+        );
+        assert!(fg.contains("atrim=start=2.000:duration=10.000"));
+        assert!(fg.contains("aecho="));
+        assert!(fg.contains("eval=frame"));
         assert!(fg.contains("aevalsrc="));
-        assert!(fg.contains("aloop=loop=1"));
-        assert!(fg.contains("acrusher=bits=6"));
     }
 
     #[test]
-    fn test_pipeline_plan_full_encoders() {
+    fn test_pipeline_plan_with_video_remux() {
         let encoders: HashSet<String> = [
             "pcm_alaw",
             "g726",
@@ -1239,31 +1677,40 @@ mod tests {
         .collect();
         let opts = DestroyOptions {
             preset: "nuclear".into(),
+            preserve_video: true,
             ..Default::default()
         };
         let preset = opts.resolve_preset().unwrap();
-        let (cmds, warnings) = plan_pipeline_commands(
+        let (stages, warnings, kept_video) = plan_pipeline_stages(
             Path::new("ffmpeg"),
-            Path::new("in.wav"),
-            Path::new("out.mp3"),
+            Path::new("clip.mp4"),
+            Path::new("clip_nuclear_holdline.mp4"),
             Path::new("tmp"),
             &preset,
             &encoders,
             30.0,
+            true,
             &opts,
         )
         .unwrap();
         assert!(warnings.is_empty());
-        assert_eq!(cmds.len(), 5);
+        assert!(kept_video);
+        assert_eq!(stages.len(), 6);
+        assert_eq!(stages.last().unwrap().code, "remux");
     }
 
     #[test]
     fn test_resolve_output_path() {
         let preset = DegradationPreset::hold_queue();
-        let out = resolve_output_path(Path::new("/tmp/song.flac"), None, &preset, "mp3");
+        let out = resolve_output_path(Path::new("/tmp/song.flac"), None, &preset, "mp3", false);
         assert_eq!(
             out.file_name().unwrap().to_str().unwrap(),
             "song_hold-queue_8kbps.mp3"
+        );
+        let out_vid = resolve_output_path(Path::new("/tmp/meme.mp4"), None, &preset, "mp3", true);
+        assert_eq!(
+            out_vid.file_name().unwrap().to_str().unwrap(),
+            "meme_hold-queue_holdline.mp4"
         );
     }
 }

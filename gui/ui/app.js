@@ -19,13 +19,26 @@
     '"Injecting authentic 150 Hz mains hum and gentle PSTN line hiss..."',
   ];
 
-  // Authentic DTMF frequency pairs for presets 1-4
+  // Authentic DTMF frequency pairs for 3x3 telephone keypad (1-9)
   const DTMF_TONES = [
     [697, 1209], // 1
     [697, 1336], // 2
     [697, 1477], // 3
     [770, 1209], // 4
+    [770, 1336], // 5
+    [770, 1477], // 6
+    [852, 1209], // 7
+    [852, 1336], // 8
+    [852, 1477], // 9
   ];
+
+  const SIGNAL_LABELS = {
+    5: { text: "5/5 CLEAR", cls: "" },
+    4: { text: "4/5 BLIPS", cls: "" },
+    3: { text: "3/5 CHOPPY", cls: "warn" },
+    2: { text: "2/5 ELEVATOR", cls: "warn" },
+    1: { text: "1/5 TUNNEL!", cls: "danger" },
+  };
 
   const DEFAULT_SETTINGS = {
     alwaysOpenRack: false,
@@ -39,6 +52,9 @@
   let settings = loadSettings();
   let presets = [];
   let selectedPresetId = "hold-queue";
+  let signalBars = 5;
+  let interruptionPath = null; // desktop path
+  let interruptionFile = null; // web File object
   let rackManuallyOpen = false;
   let callerQueue = []; // { id, name, path?, file?, status, error?, result?, originalUrl?, destroyedUrl?, jobId? }
   let activeCallerId = null;
@@ -156,8 +172,25 @@
       return null;
     },
 
-    async destroyCaller(item, options) {
+    async pickInterruptionFile() {
+      if (isTauri) return window.__TAURI__.core.invoke("pick_interruption_file");
+      return null;
+    },
+
+    async destroyCaller(item, options, isPreview = false) {
       if (isTauri) {
+        if (isPreview) {
+          const result = await window.__TAURI__.core.invoke("preview_file", {
+            inputPath: item.path,
+            options,
+          });
+          return {
+            result,
+            originalUrl: pbxFileUrl(result.input_path, false),
+            destroyedUrl: pbxFileUrl(result.output_path, true),
+            isPreview: true,
+          };
+        }
         const outputDir =
           settings.outputMode === "folder" && settings.outputDir.trim()
             ? settings.outputDir.trim()
@@ -171,12 +204,17 @@
           result,
           originalUrl: pbxFileUrl(result.input_path, false),
           destroyedUrl: pbxFileUrl(result.output_path, true),
+          isPreview: false,
         };
       } else {
         const form = new FormData();
         form.append("file", item.file, item.name);
+        if (interruptionFile) {
+          form.append("interruption", interruptionFile, interruptionFile.name);
+        }
         form.append("options", JSON.stringify(options));
-        const r = await fetch("/api/destroy", { method: "POST", body: form });
+        const endpoint = isPreview ? "/api/preview" : "/api/destroy";
+        const r = await fetch(endpoint, { method: "POST", body: form });
         if (!r.ok) {
           let errMsg = await r.text();
           try {
@@ -191,6 +229,7 @@
           jobId: data.job_id,
           originalUrl: `/api/audio/${data.job_id}/original`,
           destroyedUrl: `/api/audio/${data.job_id}/destroyed`,
+          isPreview,
         };
       }
     },
@@ -362,6 +401,21 @@
     $("lcd-preset-info").textContent = `PRESET: ${label} · ${fmt === "MP3" ? `${br} MP3` : fmt}`;
   }
 
+  function renderSignalBars() {
+    const info = SIGNAL_LABELS[signalBars] || SIGNAL_LABELS[5];
+    document.querySelectorAll("#signal-bars .sig-bar").forEach((bar) => {
+      const level = Number(bar.dataset.bars);
+      bar.className = "sig-bar";
+      if (level <= signalBars) {
+        bar.classList.add("active");
+        if (info.cls) bar.classList.add(info.cls);
+      }
+    });
+    const readout = $("signal-readout");
+    readout.textContent = info.text;
+    readout.className = `signal-readout ${info.cls}`;
+  }
+
   function gatherOptions() {
     const chimeEnabled = $("opt-chime-enable").checked;
     const loopEnabled = $("opt-loop-enable").checked;
@@ -369,9 +423,17 @@
       preset: selectedPresetId,
       bitrate: $("adv-bitrate").value,
       output_format: $("adv-format").value,
+      trim_start_sec: null,
       loop_seconds: loopEnabled ? Number($("opt-loop-sec").value) || 30 : null,
       loops: loopEnabled ? Math.max(1, Number($("opt-loop-count").value) || 1) : 1,
       chime_every: chimeEnabled ? Number($("opt-chime-sec").value) || 15 : null,
+      interruption_path: isTauri ? interruptionPath : null,
+      interruption_every:
+        interruptionPath || interruptionFile
+          ? Number($("adv-intr-sec").value) || 15
+          : null,
+      signal_bars: signalBars,
+      preserve_video: $("opt-keep-video").checked,
       bitrate_only: $("opt-bitrate-only").checked,
       overdrive_db: Number($("adv-overdrive").value),
       crush_bits: Number($("adv-crush").value),
@@ -420,6 +482,7 @@
     const pending = callerQueue.filter((c) => c.status === "queued" || c.status === "error").length;
     const total = callerQueue.length;
     $("btn-destroy").disabled = isProcessing || total === 0;
+    $("btn-preview").disabled = isProcessing || total === 0;
     if (total === 0) {
       $("destroy-btn-sub").textContent = "Drop a file to patch through";
       setLcd("LINE READY — AWAITING CALLER AUDIO", HOLD_QUIPS[0], "standby");
@@ -485,11 +548,55 @@
     });
   }
 
+  async function previewFirstCaller() {
+    if (isProcessing || callerQueue.length === 0) return;
+    const item = callerQueue.find((c) => c.id === activeCallerId) || callerQueue[0];
+    if (!item) return;
+
+    isProcessing = true;
+    playReceiverClick();
+    $("btn-destroy").disabled = true;
+    $("btn-preview").disabled = true;
+    startHoldTimer();
+    setLcd(`5s INSTANT PREVIEW — ${item.name}`, undefined, "hold");
+
+    try {
+      const res = await api.destroyCaller(item, gatherOptions(), true);
+      const previewItem = {
+        ...item,
+        name: `[5s PREVIEW] ${item.name}`,
+        status: "done",
+        result: res.result,
+        jobId: res.jobId,
+        originalUrl: res.originalUrl,
+        destroyedUrl: res.destroyedUrl,
+        isPreview: true,
+      };
+      loadMonitorForCaller(previewItem);
+      playHoldChime();
+      setLcd(
+        "5s PREVIEW READY — AUDITION BELOW",
+        `"Like how awful it sounds? Hit DESTROY AUDIO to render the full file."`,
+        "done"
+      );
+      audioB.play().catch(() => {});
+      $("btn-play").textContent = "❚❚ PAUSE";
+    } catch (err) {
+      setLcd("PREVIEW FAILED", String(err?.message || err), "standby");
+    } finally {
+      stopHoldTimer();
+      isProcessing = false;
+      $("btn-destroy").disabled = callerQueue.length === 0;
+      $("btn-preview").disabled = callerQueue.length === 0;
+    }
+  }
+
   async function processQueue() {
     if (isProcessing || callerQueue.length === 0) return;
     isProcessing = true;
     playReceiverClick();
     $("btn-destroy").disabled = true;
+    $("btn-preview").disabled = true;
     startHoldTimer();
 
     // If all items were already done, re-run them with new settings
@@ -536,6 +643,7 @@
     stopHoldTimer();
     isProcessing = false;
     $("btn-destroy").disabled = callerQueue.length === 0;
+    $("btn-preview").disabled = callerQueue.length === 0;
     $("destroy-btn-sub").textContent = "Re-destroy queue with current settings";
 
     if (successCount > 0) {
@@ -837,6 +945,61 @@
       onQueueChanged();
     });
     $("btn-destroy").addEventListener("click", processQueue);
+    $("btn-preview").addEventListener("click", previewFirstCaller);
+
+    // Signal Bars ("Tunnel Mode")
+    document.querySelectorAll("#signal-bars .sig-bar").forEach((bar) => {
+      bar.addEventListener("click", () => {
+        signalBars = Number(bar.dataset.bars);
+        playDtmf(signalBars - 1);
+        renderSignalBars();
+      });
+    });
+
+    // Custom Operator Interruption Clip
+    $("btn-pick-intr").addEventListener("click", async () => {
+      if (isTauri) {
+        const picked = await api.pickInterruptionFile();
+        if (picked) {
+          interruptionPath = picked;
+          $("intr-file-name").textContent = picked.split(/[\\/]/).pop() || picked;
+          $("btn-clear-intr").classList.remove("hidden");
+        }
+      } else {
+        $("intr-file-input").click();
+      }
+    });
+    $("intr-file-input").addEventListener("change", (e) => {
+      const f = e.target.files?.[0];
+      if (f) {
+        interruptionFile = f;
+        $("intr-file-name").textContent = f.name;
+        $("btn-clear-intr").classList.remove("hidden");
+      }
+      e.target.value = "";
+    });
+    $("btn-clear-intr").addEventListener("click", () => {
+      interruptionPath = null;
+      interruptionFile = null;
+      $("intr-file-name").textContent = "None (optional voice/jingle mixed through codecs)";
+      $("btn-clear-intr").classList.add("hidden");
+    });
+
+    // Tauri stage-by-stage progress listener
+    if (isTauri && window.__TAURI__.event?.listen) {
+      window.__TAURI__.event
+        .listen("destroy-stage", (ev) => {
+          const p = ev.payload;
+          if (p && isProcessing) {
+            setLcd(
+              `STAGE ${p.stage_index}/${p.total_stages} · ${p.label.toUpperCase()}`,
+              undefined,
+              "hold"
+            );
+          }
+        })
+        .catch(() => {});
+    }
 
     // A/B Player controls
     $("btn-ab-a").addEventListener("click", () => setAbChannel("a", true));
@@ -873,6 +1036,7 @@
   async function init() {
     syncMuteUi();
     updateRackVisibility();
+    renderSignalBars();
     wireEvents();
 
     try {

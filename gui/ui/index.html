@@ -92,11 +92,24 @@
       <section class="panel control-panel">
         <div class="panel-label">
           <span>SELECT DEGRADATION LINE</span>
-          <span class="panel-tag">4 PRESETS</span>
+          <span class="panel-tag">9-KEY PBX PAD</span>
         </div>
 
         <div id="preset-grid" class="preset-grid">
-          <!-- Populated dynamically from backend presets -->
+          <!-- Populated dynamically as a 3x3 telephone keypad -->
+        </div>
+
+        <!-- Cellular Signal Strength ("Tunnel Mode") -->
+        <div class="signal-bar-row">
+          <span class="signal-label">CELL SIGNAL:</span>
+          <div class="signal-bars" id="signal-bars" role="group" aria-label="Cellular signal strength">
+            <button type="button" class="sig-bar active" data-bars="1" title="1 bar: Deep Tunnel Mode"></button>
+            <button type="button" class="sig-bar active" data-bars="2" title="2 bars: Elevator / Bad Commute"></button>
+            <button type="button" class="sig-bar active" data-bars="3" title="3 bars: Choppy Reception"></button>
+            <button type="button" class="sig-bar active" data-bars="4" title="4 bars: Occasional Blips"></button>
+            <button type="button" class="sig-bar active" data-bars="5" title="5 bars: Clear Link (No Dropouts)"></button>
+          </div>
+          <span class="signal-readout" id="signal-readout">5/5 CLEAR</span>
         </div>
 
         <!-- Quick Fun Switches -->
@@ -116,14 +129,23 @@
             <input type="number" id="opt-loop-count" class="mini-input narrow" value="4" min="1" max="20" step="1" />
           </label>
 
+          <label class="switch-row" id="keep-video-row">
+            <input type="checkbox" id="opt-keep-video" />
+            <span>Keep Video Track (MP4) &mdash; destroy audio only</span>
+          </label>
+
           <label class="switch-row">
             <input type="checkbox" id="opt-bitrate-only" />
             <span>Plain Bitrate Only (skip telecom chain for A/B comparison)</span>
           </label>
         </div>
 
-        <!-- Big DESTROY Action -->
+        <!-- Big DESTROY Action + Instant 5s Preview -->
         <div class="action-bar">
+          <button id="btn-preview" class="preview-btn" type="button" disabled title="Fast 5-second audition into temp without saving">
+            <span class="preview-btn-top">⚡ 5s PREVIEW</span>
+            <span class="preview-btn-sub">Audition slice</span>
+          </button>
           <button id="btn-destroy" class="destroy-btn" type="button" disabled>
             <span class="destroy-btn-top">☎ DESTROY AUDIO</span>
             <span class="destroy-btn-sub" id="destroy-btn-sub">Drop a file to patch through</span>
@@ -206,6 +228,20 @@
           <label><input type="checkbox" id="adv-no-hum" /> Strip 150 Hz Mains Hum</label>
           <label><input type="checkbox" id="adv-strict" /> Strict Codecs (no fallbacks)</label>
           <button id="btn-reset-rack" class="link-btn" type="button">Reset to Preset</button>
+        </div>
+
+        <!-- Custom Operator Interruption Clip -->
+        <div class="interruption-row">
+          <span class="intr-label">OPERATOR INTERRUPTION CLIP:</span>
+          <input type="file" id="intr-file-input" accept="audio/*" hidden />
+          <button id="btn-pick-intr" class="hw-btn small" type="button">Pick Clip…</button>
+          <span id="intr-file-name" class="intr-name">None (optional voice/jingle mixed through codecs)</span>
+          <label class="intr-every">
+            <span>every</span>
+            <input type="number" id="adv-intr-sec" class="mini-input" value="15" min="3" max="120" step="1" />
+            <span>sec</span>
+          </label>
+          <button id="btn-clear-intr" class="link-btn danger hidden" type="button">Clear</button>
         </div>
       </div>
     </section>
