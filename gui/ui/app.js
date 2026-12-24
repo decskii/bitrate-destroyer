@@ -41,7 +41,7 @@
   };
 
   const DEFAULT_SETTINGS = {
-    alwaysOpenRack: false,
+    showEngineerRack: false,
     sfxEnabled: true,
     outputMode: "same", // "same" | "folder"
     outputDir: "",
@@ -55,7 +55,7 @@
   let signalBars = 5;
   let interruptionPath = null; // desktop path
   let interruptionFile = null; // web File object
-  let rackManuallyOpen = false;
+  let rackManuallyOpen = true;
   let callerQueue = []; // { id, name, path?, file?, status, error?, result?, originalUrl?, destroyedUrl?, jobId? }
   let activeCallerId = null;
   let isProcessing = false;
@@ -353,14 +353,12 @@
   }
 
   function updateRackVisibility() {
-    const open = settings.alwaysOpenRack || rackManuallyOpen;
+    const enabled = Boolean(settings.showEngineerRack);
+    $("rack-wrapper").classList.toggle("hidden", !enabled);
+    const open = enabled && rackManuallyOpen;
     $("rack-body").classList.toggle("hidden", !open);
     $("btn-toggle-rack").setAttribute("aria-expanded", String(open));
-    $("rack-chevron").textContent = settings.alwaysOpenRack
-      ? "PINNED OPEN (SETTINGS)"
-      : open
-      ? "▲ COLLAPSE"
-      : "▼ EXPAND";
+    $("rack-chevron").textContent = open ? "▲ COLLAPSE" : "▼ EXPAND";
   }
 
   function syncMuteUi() {
@@ -1355,7 +1353,7 @@
 
     // Settings Modal
     $("btn-settings").addEventListener("click", () => {
-      $("set-always-rack").checked = settings.alwaysOpenRack;
+      $("set-show-rack").checked = Boolean(settings.showEngineerRack);
       $("set-sfx").checked = settings.sfxEnabled;
       $("set-output-mode").value = settings.outputMode;
       $("set-output-dir").value = settings.outputDir;
@@ -1371,8 +1369,9 @@
       if (e.target === $("settings-modal")) closeModal();
     });
 
-    $("set-always-rack").addEventListener("change", (e) => {
-      settings.alwaysOpenRack = e.target.checked;
+    $("set-show-rack").addEventListener("change", (e) => {
+      settings.showEngineerRack = e.target.checked;
+      if (settings.showEngineerRack) rackManuallyOpen = true;
       saveSettings();
       updateRackVisibility();
     });
@@ -1412,7 +1411,6 @@
 
     // Rack drawer toggle
     $("btn-toggle-rack").addEventListener("click", () => {
-      if (settings.alwaysOpenRack) return;
       rackManuallyOpen = !rackManuallyOpen;
       updateRackVisibility();
     });
