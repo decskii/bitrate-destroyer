@@ -1617,7 +1617,11 @@
 
     // Receipt Modal actions
     $("btn-receipt").addEventListener("click", () => {
-      const item = callerQueue.find((c) => c.id === activeCallerId) || lastReceiptItem;
+      const active = callerQueue.find((c) => c.id === activeCallerId);
+      const item =
+        (lastReceiptItem && lastReceiptItem.result ? lastReceiptItem : null) ||
+        (active && active.result ? active : null) ||
+        (active && active.previewResult ? active.previewResult : null);
       if (item && item.result) openReceiptModal(item);
     });
     const closeReceipt = () => $("receipt-modal").classList.add("hidden");
@@ -1635,11 +1639,29 @@
       }
     });
     $("btn-download-receipt").addEventListener("click", () => {
-      const a = document.createElement("a");
-      a.download = `holdline2006_receipt.png`;
-      a.href = $("receipt-canvas").toDataURL("image/png");
-      a.click();
-      $("receipt-feedback").textContent = "Downloaded PNG receipt!";
+      $("receipt-canvas").toBlob(async (blob) => {
+        if (!blob) return;
+        if (isTauri) {
+          try {
+            const buf = await blob.arrayBuffer();
+            const saved = await window.__TAURI__.core.invoke("save_receipt_png", {
+              pngBytes: Array.from(new Uint8Array(buf)),
+            });
+            $("receipt-feedback").textContent = saved
+              ? `Saved receipt to ${saved}`
+              : "Save cancelled.";
+          } catch (e) {
+            $("receipt-feedback").textContent = `Save failed: ${e}`;
+          }
+        } else {
+          const a = document.createElement("a");
+          a.download = "holdline2006_receipt.png";
+          a.href = URL.createObjectURL(blob);
+          a.click();
+          setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+          $("receipt-feedback").textContent = "Downloaded PNG receipt!";
+        }
+      }, "image/png");
     });
     $("btn-copy-receipt-img").addEventListener("click", () => {
       $("receipt-canvas").toBlob(async (blob) => {

@@ -214,6 +214,25 @@ async fn save_as_copy(source_path: String) -> Result<Option<String>, String> {
 }
 
 #[tauri::command]
+async fn save_receipt_png(png_bytes: Vec<u8>) -> Result<Option<String>, String> {
+    tokio::task::spawn_blocking(move || {
+        let dest = rfd::FileDialog::new()
+            .set_title("Save Destruction Receipt PNG")
+            .set_file_name("holdline2006_receipt.png")
+            .add_filter("PNG Image", &["png"])
+            .save_file();
+        if let Some(target) = dest {
+            std::fs::write(&target, &png_bytes).map_err(|e| e.to_string())?;
+            Ok(Some(target.display().to_string()))
+        } else {
+            Ok(None)
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 fn reveal_in_folder(path: String) -> Result<(), String> {
     let p = PathBuf::from(&path);
     #[cfg(target_os = "windows")]
@@ -304,6 +323,7 @@ pub fn run() {
             destroy_file,
             preview_file,
             save_as_copy,
+            save_receipt_png,
             reveal_in_folder
         ])
         .run(tauri::generate_context!())
