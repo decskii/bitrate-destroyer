@@ -176,9 +176,13 @@ PRESETS: dict[str, DegradationPreset] = {
 
 
 def _load_shared_presets() -> None:
-    """Sync CLI preset parameters from sibling presets.json when present."""
-    catalog_path = Path(__file__).with_name("presets.json")
-    if not catalog_path.is_file():
+    """Sync CLI preset parameters from presets.json (repo root or installed wheel data dir)."""
+    candidates = (
+        Path(__file__).with_name("presets.json"),
+        Path(sys.prefix) / "share" / "bitrate-destroyer" / "presets.json",
+    )
+    catalog_path = next((p for p in candidates if p.is_file()), None)
+    if catalog_path is None:
         return
     try:
         raw = json.loads(catalog_path.read_text(encoding="utf-8"))

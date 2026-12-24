@@ -35,6 +35,25 @@ jobs:
       - name: Run unit tests
         run: python -m unittest discover -s tests -v
 
+      - name: Build and verify wheel/sdist include presets.json
+        if: matrix.python-version == '3.13'
+        run: |
+          python -m pip install --no-input build
+          python -m build --outdir dist
+          python -c '
+          import glob, tarfile, zipfile
+          wheels = glob.glob("dist/*.whl")
+          sdists = glob.glob("dist/*.tar.gz")
+          assert wheels and sdists, "Missing wheel or sdist"
+          with zipfile.ZipFile(wheels[0]) as z:
+              names = z.namelist()
+              assert any(n.endswith("presets.json") for n in names), f"presets.json missing from wheel: {names}"
+          with tarfile.open(sdists[0]) as t:
+              names = t.getnames()
+              assert any(n.endswith("presets.json") for n in names), f"presets.json missing from sdist: {names}"
+          print("Verified presets.json is included in both wheel and sdist.")
+          '
+
   rust-core-and-web:
     runs-on: ubuntu-latest
     steps:
@@ -58,6 +77,39 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: "gui -> target"
+
+      - name: Check Tauri desktop app (Clippy --locked, deny warnings)
+        run: cargo clippy --locked --manifest-path gui/Cargo.toml -p bitrate-destroyer-gui --all-targets -- -D warnings
+
+      - name: Run Tauri desktop unit tests (--locked)
+        run: cargo test --locked --manifest-path gui/Cargo.toml -p bitrate-destroyer-gui
+
+  rust-tauri-cross-platform:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Linux Tauri system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libgtk-3-dev \
+            libsoup-3.0-dev \
+            libjavascriptcoregtk-4.1-dev
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3

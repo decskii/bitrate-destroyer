@@ -61,6 +61,7 @@
   let isProcessing = false;
   let cancelRequested = false;
   let activeAbortController = null;
+  let activeWebJobId = null;
   let webStagePollInterval = null;
   let holdTimerInterval = null;
   let holdSeconds = 0;
@@ -231,6 +232,9 @@
           form.append("interruption", interruptionFile, interruptionFile.name);
         }
         form.append("options", JSON.stringify(options));
+        const clientJobId = `web_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+        form.append("client_job_id", clientJobId);
+        activeWebJobId = clientJobId;
         const endpoint = isPreview ? "/api/preview" : "/api/destroy";
         activeAbortController = new AbortController();
         const r = await fetch(endpoint, {
@@ -239,6 +243,7 @@
           signal: activeAbortController.signal,
         });
         activeAbortController = null;
+        activeWebJobId = null;
         if (!r.ok) {
           let errMsg = await r.text();
           try {
@@ -262,11 +267,17 @@
       if (isTauri) {
         return window.__TAURI__.core.invoke("cancel_processing").catch(() => {});
       }
-      await fetch("/api/cancel", { method: "POST" }).catch(() => {});
+      const payload = activeWebJobId ? { job_id: activeWebJobId } : {};
+      await fetch("/api/cancel", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      }).catch(() => {});
       if (activeAbortController) {
         activeAbortController.abort();
         activeAbortController = null;
       }
+      activeWebJobId = null;
     },
 
     async saveAs(item) {
