@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use tauri::http::{header, Response, StatusCode};
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, DragDropEvent, Emitter, Manager, State, WindowEvent};
 use tempfile::TempDir;
 
 static PREVIEW_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -64,7 +64,13 @@ impl AllowedPaths {
         };
         self.0
             .read()
-            .map(|guard| guard.contains(&canon))
+            .map(|guard| {
+                guard.contains(&canon)
+                    || canon
+                        .parent()
+                        .map(|parent| guard.contains(parent))
+                        .unwrap_or(false)
+            })
             .unwrap_or(false)
     }
 }
@@ -88,13 +94,19 @@ async fn check_health(
 
 #[tauri::command]
 async fn probe_file(
+    allowed: State<'_, AllowedPaths>,
     input_path: String,
     ffprobe_path: Option<String>,
 ) -> Result<AudioStats, String> {
+    let allowed = allowed.inner().clone();
     tokio::task::spawn_blocking(move || {
+        let p = Path::new(&input_path);
+        if !allowed.is_allowed(p) {
+            return Err("Access denied: path is not in the active session allowlist.".into());
+        }
         let ffprobe_exe =
             find_binary("ffprobe", ffprobe_path.as_deref()).map_err(|e| e.to_string())?;
-        probe_audio(&ffprobe_exe, Path::new(&input_path)).map_err(|e| e.to_string())
+        probe_audio(&ffprobe_exe, p).map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -114,8 +126,11 @@ async fn expand_paths(
         let mut out = Vec::new();
         for raw in paths {
             let p = PathBuf::from(&raw);
+            // Only expand paths previously authorized by native OS drag-drop or file dialog.
+            if !allowed.is_allowed(&p) {
+                continue;
+            }
             if p.is_file() {
-                allowed.allow(&p);
                 out.push(p.display().to_string());
             } else if p.is_dir() {
                 if let Ok(entries) = std::fs::read_dir(&p) {
@@ -174,8 +189,11 @@ async fn pick_files(allowed: State<'_, AllowedPaths>) -> Result<Vec<String>, Str
 }
 
 #[tauri::command]
-async fn pick_interruption_file() -> Result<Option<String>, String> {
-    tokio::task::spawn_blocking(|| {
+async fn pick_interruption_file(
+    allowed: State<'_, AllowedPaths>,
+) -> Result<Option<String>, String> {
+    let allowed = allowed.inner().clone();
+    tokio::task::spawn_blocking(move || {
         rfd::FileDialog::new()
             .set_title("Select Custom Operator Interruption Audio Clip")
             .add_filter(
@@ -184,7 +202,10 @@ async fn pick_interruption_file() -> Result<Option<String>, String> {
             )
             .add_filter("All Files", &["*"])
             .pick_file()
-            .map(|p| p.display().to_string())
+            .map(|p| {
+                allowed.allow(&p);
+                p.display().to_string()
+            })
     })
     .await
     .map_err(|e| e.to_string())
@@ -213,7 +234,19 @@ async fn destroy_file(
     let allowed = allowed.inner().clone();
     tokio::task::spawn_blocking(move || {
         let in_path = PathBuf::from(&input_path);
-        allowed.allow(&in_path);
+        if !allowed.is_allowed(&in_path) {
+            return Err("Access denied: input path is not in the active session allowlist.".into());
+        }
+        if let Some(ref intr) = options.interruption_path {
+            let intr_trimmed = intr.trim();
+            if !intr_trimmed.is_empty() && !allowed.is_allowed(Path::new(intr_trimmed)) {
+                return Err(
+                    "Access denied: interruption clip is not in the active session allowlist."
+                        .into(),
+                );
+            }
+        }
+        options.validate().map_err(|e| e.to_string())?;
         let preset = options.resolve_preset().map_err(|e| e.to_string())?;
         let fmt = options.resolved_format().map_err(|e| e.to_string())?;
         let has_video = if options.preserve_video {
@@ -255,7 +288,18 @@ async fn preview_file(
     let previews = previews.inner().clone();
     tokio::task::spawn_blocking(move || {
         let in_path = PathBuf::from(&input_path);
-        allowed.allow(&in_path);
+        if !allowed.is_allowed(&in_path) {
+            return Err("Access denied: input path is not in the active session allowlist.".into());
+        }
+        if let Some(ref intr) = options.interruption_path {
+            let intr_trimmed = intr.trim();
+            if !intr_trimmed.is_empty() && !allowed.is_allowed(Path::new(intr_trimmed)) {
+                return Err(
+                    "Access denied: interruption clip is not in the active session allowlist."
+                        .into(),
+                );
+            }
+        }
         options.preserve_video = false;
         options.loop_seconds = Some(options.loop_seconds.unwrap_or(5.0).clamp(2.0, 8.0));
         options.loops = Some(1);
@@ -392,6 +436,14 @@ pub fn run() {
     tauri::Builder::default()
         .manage(allowed_paths)
         .manage(preview_store)
+        .on_window_event(|window, event| {
+            if let WindowEvent::DragDrop(DragDropEvent::Drop { paths, .. }) = event {
+                let allowed = window.state::<AllowedPaths>();
+                for p in paths {
+                    allowed.allow(p);
+                }
+            }
+        })
         .register_uri_scheme_protocol("pbx", move |_ctx, req| {
             let uri_str = req.uri().to_string();
             let parsed = url::Url::parse(&uri_str).ok();
