@@ -1,13 +1,13 @@
 //! Tauri v2 desktop backend for HOLD-LINE 2006.
 
 use bitrate_destroyer_core::{
-    all_presets, check_ffmpeg_health, destroy_audio_file_with_progress, find_binary, probe_audio,
+    all_presets, check_ffmpeg_health, destroy_audio_file_with_control, find_binary, probe_audio,
     resolve_output_path, AudioStats, DegradationPreset, DestroyOptions, DestroyResult,
     FfmpegHealth,
 };
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use tauri::http::{header, Response, StatusCode};
 use tauri::{AppHandle, DragDropEvent, Emitter, Manager, State, WindowEvent};
@@ -15,6 +15,9 @@ use tempfile::TempDir;
 
 static PREVIEW_COUNTER: AtomicU64 = AtomicU64::new(0);
 const MAX_SESSION_PREVIEWS: usize = 15;
+
+#[derive(Clone, Default)]
+struct CancelFlag(Arc<AtomicBool>);
 
 #[derive(Clone)]
 struct PreviewStore {
@@ -224,14 +227,22 @@ async fn pick_folder() -> Result<Option<String>, String> {
 }
 
 #[tauri::command]
+fn cancel_processing(cancel: State<'_, CancelFlag>) {
+    cancel.0.store(true, Ordering::Relaxed);
+}
+
+#[tauri::command]
 async fn destroy_file(
     app: AppHandle,
     allowed: State<'_, AllowedPaths>,
+    cancel: State<'_, CancelFlag>,
     input_path: String,
     output_dir: Option<String>,
     options: DestroyOptions,
 ) -> Result<DestroyResult, String> {
     let allowed = allowed.inner().clone();
+    let cancel_arc = cancel.0.clone();
+    cancel_arc.store(false, Ordering::Relaxed);
     tokio::task::spawn_blocking(move || {
         let in_path = PathBuf::from(&input_path);
         if !allowed.is_allowed(&in_path) {
@@ -265,9 +276,15 @@ async fn destroy_file(
             .map(PathBuf::from);
         let out_path =
             resolve_output_path(&in_path, out_dir_pb.as_deref(), &preset, &fmt, has_video);
-        let res = destroy_audio_file_with_progress(&in_path, &out_path, &options, |progress| {
-            let _ = app.emit("destroy-stage", &progress);
-        })
+        let res = destroy_audio_file_with_control(
+            &in_path,
+            &out_path,
+            &options,
+            Some(&cancel_arc),
+            |progress| {
+                let _ = app.emit("destroy-stage", &progress);
+            },
+        )
         .map_err(|e| e.to_string())?;
         allowed.allow(&out_path);
         Ok(res)
@@ -281,11 +298,14 @@ async fn preview_file(
     app: AppHandle,
     allowed: State<'_, AllowedPaths>,
     previews: State<'_, PreviewStore>,
+    cancel: State<'_, CancelFlag>,
     input_path: String,
     mut options: DestroyOptions,
 ) -> Result<DestroyResult, String> {
     let allowed = allowed.inner().clone();
     let previews = previews.inner().clone();
+    let cancel_arc = cancel.0.clone();
+    cancel_arc.store(false, Ordering::Relaxed);
     tokio::task::spawn_blocking(move || {
         let in_path = PathBuf::from(&input_path);
         if !allowed.is_allowed(&in_path) {
@@ -308,9 +328,15 @@ async fn preview_file(
         let fmt = options.resolved_format().map_err(|e| e.to_string())?;
         let seq = PREVIEW_COUNTER.fetch_add(1, Ordering::Relaxed) + 1;
         let out_path = previews.path_for(&format!("preview_{seq}_{}.{fmt}", preset.id));
-        let res = destroy_audio_file_with_progress(&in_path, &out_path, &options, |progress| {
-            let _ = app.emit("destroy-stage", &progress);
-        })
+        let res = destroy_audio_file_with_control(
+            &in_path,
+            &out_path,
+            &options,
+            Some(&cancel_arc),
+            |progress| {
+                let _ = app.emit("destroy-stage", &progress);
+            },
+        )
         .map_err(|e| e.to_string())?;
         allowed.allow(&out_path);
         previews.record_and_evict(out_path);
@@ -424,9 +450,91 @@ fn guess_mime(path: &Path) -> &'static str {
     }
 }
 
+fn handle_pbx_request(
+    allowed: &AllowedPaths,
+    uri_str: &str,
+    range_hdr: Option<&str>,
+    tauri_origin: &str,
+) -> Response<Vec<u8>> {
+    let parsed = url::Url::parse(uri_str).ok();
+    let file_path = parsed.and_then(|u| {
+        u.query_pairs()
+            .find(|(k, _)| k == "path")
+            .map(|(_, v)| PathBuf::from(v.into_owned()))
+    });
+
+    let Some(path) = file_path else {
+        return Response::builder()
+            .status(StatusCode::BAD_REQUEST)
+            .body(Vec::new())
+            .unwrap();
+    };
+
+    if !allowed.is_allowed(&path) {
+        return Response::builder()
+            .status(StatusCode::FORBIDDEN)
+            .body(Vec::new())
+            .unwrap();
+    }
+
+    match std::fs::read(&path) {
+        Ok(bytes) => {
+            let total = bytes.len();
+            let mime = guess_mime(&path);
+            if let Some(range_hdr) = range_hdr {
+                if let Some(spec) = range_hdr.strip_prefix("bytes=") {
+                    let first_range = spec.split(',').next().unwrap_or("");
+                    let mut parts = first_range.splitn(2, '-');
+                    let start_str = parts.next().unwrap_or("").trim();
+                    let end_str = parts.next().unwrap_or("").trim();
+                    let start = start_str.parse::<usize>().unwrap_or(0);
+                    let end = if end_str.is_empty() {
+                        total.saturating_sub(1)
+                    } else {
+                        end_str
+                            .parse::<usize>()
+                            .unwrap_or(total.saturating_sub(1))
+                            .min(total.saturating_sub(1))
+                    };
+                    if start <= end && start < total {
+                        let slice = bytes[start..=end].to_vec();
+                        return Response::builder()
+                            .status(StatusCode::PARTIAL_CONTENT)
+                            .header(header::CONTENT_TYPE, mime)
+                            .header(header::ACCEPT_RANGES, "bytes")
+                            .header(
+                                header::CONTENT_RANGE,
+                                format!("bytes {start}-{end}/{total}"),
+                            )
+                            .header(header::CONTENT_LENGTH, slice.len().to_string())
+                            .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+                            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, tauri_origin)
+                            .body(slice)
+                            .unwrap();
+                    }
+                }
+            }
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, mime)
+                .header(header::ACCEPT_RANGES, "bytes")
+                .header(header::CONTENT_LENGTH, total.to_string())
+                .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+                .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, tauri_origin)
+                .body(bytes)
+                .unwrap()
+        }
+        Err(_) => Response::builder()
+            .status(StatusCode::NOT_FOUND)
+            .body(Vec::new())
+            .unwrap(),
+    }
+}
+
 pub fn run() {
     let allowed_paths = AllowedPaths::default();
     let preview_store = PreviewStore::new();
+    let cancel_flag = CancelFlag::default();
     let allowed_for_proto = allowed_paths.clone();
     #[cfg(windows)]
     let tauri_origin = "http://tauri.localhost";
@@ -436,6 +544,7 @@ pub fn run() {
     tauri::Builder::default()
         .manage(allowed_paths)
         .manage(preview_store)
+        .manage(cancel_flag)
         .on_window_event(|window, event| {
             if let WindowEvent::DragDrop(DragDropEvent::Drop { paths, .. }) = event {
                 let allowed = window.state::<AllowedPaths>();
@@ -446,83 +555,11 @@ pub fn run() {
         })
         .register_uri_scheme_protocol("pbx", move |_ctx, req| {
             let uri_str = req.uri().to_string();
-            let parsed = url::Url::parse(&uri_str).ok();
-            let file_path = parsed.and_then(|u| {
-                u.query_pairs()
-                    .find(|(k, _)| k == "path")
-                    .map(|(_, v)| PathBuf::from(v.into_owned()))
-            });
-
-            let Some(path) = file_path else {
-                return Response::builder()
-                    .status(StatusCode::BAD_REQUEST)
-                    .body(Vec::new())
-                    .unwrap();
-            };
-
-            if !allowed_for_proto.is_allowed(&path) {
-                return Response::builder()
-                    .status(StatusCode::FORBIDDEN)
-                    .body(Vec::new())
-                    .unwrap();
-            }
-
-            match std::fs::read(&path) {
-                Ok(bytes) => {
-                    let total = bytes.len();
-                    let mime = guess_mime(&path);
-                    if let Some(range_hdr) = req
-                        .headers()
-                        .get(header::RANGE)
-                        .and_then(|v| v.to_str().ok())
-                    {
-                        if let Some(spec) = range_hdr.strip_prefix("bytes=") {
-                            let first_range = spec.split(',').next().unwrap_or("");
-                            let mut parts = first_range.splitn(2, '-');
-                            let start_str = parts.next().unwrap_or("").trim();
-                            let end_str = parts.next().unwrap_or("").trim();
-                            let start = start_str.parse::<usize>().unwrap_or(0);
-                            let end = if end_str.is_empty() {
-                                total.saturating_sub(1)
-                            } else {
-                                end_str
-                                    .parse::<usize>()
-                                    .unwrap_or(total.saturating_sub(1))
-                                    .min(total.saturating_sub(1))
-                            };
-                            if start <= end && start < total {
-                                let slice = bytes[start..=end].to_vec();
-                                return Response::builder()
-                                    .status(StatusCode::PARTIAL_CONTENT)
-                                    .header(header::CONTENT_TYPE, mime)
-                                    .header(header::ACCEPT_RANGES, "bytes")
-                                    .header(
-                                        header::CONTENT_RANGE,
-                                        format!("bytes {start}-{end}/{total}"),
-                                    )
-                                    .header(header::CONTENT_LENGTH, slice.len().to_string())
-                                    .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
-                                    .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, tauri_origin)
-                                    .body(slice)
-                                    .unwrap();
-                            }
-                        }
-                    }
-                    Response::builder()
-                        .status(StatusCode::OK)
-                        .header(header::CONTENT_TYPE, mime)
-                        .header(header::ACCEPT_RANGES, "bytes")
-                        .header(header::CONTENT_LENGTH, total.to_string())
-                        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
-                        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, tauri_origin)
-                        .body(bytes)
-                        .unwrap()
-                }
-                Err(_) => Response::builder()
-                    .status(StatusCode::NOT_FOUND)
-                    .body(Vec::new())
-                    .unwrap(),
-            }
+            let range_hdr = req
+                .headers()
+                .get(header::RANGE)
+                .and_then(|v| v.to_str().ok());
+            handle_pbx_request(&allowed_for_proto, &uri_str, range_hdr, tauri_origin)
         })
         .invoke_handler(tauri::generate_handler![
             get_presets,
@@ -532,6 +569,7 @@ pub fn run() {
             pick_files,
             pick_interruption_file,
             pick_folder,
+            cancel_processing,
             destroy_file,
             preview_file,
             save_as_copy,
@@ -540,4 +578,103 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running HOLD-LINE 2006 desktop application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_allowed_paths_enforces_session_allowlist_and_parent_dir() {
+        let tmp = TempDir::new().unwrap();
+        let file = tmp.path().join("song.mp3");
+        let unlisted = TempDir::new().unwrap();
+        let secret = unlisted.path().join("secret.txt");
+        std::fs::write(&file, b"audio").unwrap();
+        std::fs::write(&secret, b"nope").unwrap();
+
+        let allowed = AllowedPaths::default();
+        assert!(!allowed.is_allowed(&file));
+        assert!(!allowed.is_allowed(&secret));
+
+        allowed.allow(&file);
+        assert!(allowed.is_allowed(&file));
+        assert!(!allowed.is_allowed(&secret));
+
+        // Dropping a directory authorizes children inside it (for expand_paths / drag-drop)
+        let dir_drop = TempDir::new().unwrap();
+        let child = dir_drop.path().join("track.wav");
+        std::fs::write(&child, b"wav").unwrap();
+        allowed.allow(dir_drop.path());
+        assert!(allowed.is_allowed(&child));
+    }
+
+    #[test]
+    fn test_preview_store_evicts_old_files_and_cleans_on_drop() {
+        let store = PreviewStore::new();
+        let dir_path = store.dir.path().to_path_buf();
+        let mut created = Vec::new();
+        for i in 0..(MAX_SESSION_PREVIEWS + 3) {
+            let p = store.path_for(&format!("preview_{i}.mp3"));
+            std::fs::write(&p, b"data").unwrap();
+            store.record_and_evict(p.clone());
+            created.push(p);
+        }
+        assert!(!created[0].exists());
+        assert!(!created[1].exists());
+        assert!(!created[2].exists());
+        assert!(created.last().unwrap().exists());
+        drop(store);
+        assert!(!dir_path.exists());
+    }
+
+    #[test]
+    fn test_pbx_protocol_enforces_allowlist_and_range_requests() {
+        let tmp = TempDir::new().unwrap();
+        let file = tmp.path().join("clip.mp3");
+        let payload: Vec<u8> = (0u8..100).collect();
+        std::fs::write(&file, &payload).unwrap();
+
+        let allowed = AllowedPaths::default();
+        let encoded = url::form_urlencoded::byte_serialize(file.to_string_lossy().as_bytes())
+            .collect::<String>();
+        let uri = format!("pbx://localhost/file?path={encoded}");
+
+        // Missing path -> 400
+        let r_bad = handle_pbx_request(
+            &allowed,
+            "pbx://localhost/file",
+            None,
+            "http://tauri.localhost",
+        );
+        assert_eq!(r_bad.status(), StatusCode::BAD_REQUEST);
+
+        // Unlisted path -> 403
+        let r_forb = handle_pbx_request(&allowed, &uri, None, "http://tauri.localhost");
+        assert_eq!(r_forb.status(), StatusCode::FORBIDDEN);
+
+        // Allowed path -> 200 with nosniff & full bytes
+        allowed.allow(&file);
+        let r_ok = handle_pbx_request(&allowed, &uri, None, "http://tauri.localhost");
+        assert_eq!(r_ok.status(), StatusCode::OK);
+        assert_eq!(
+            r_ok.headers().get(header::X_CONTENT_TYPE_OPTIONS).unwrap(),
+            "nosniff"
+        );
+        assert_eq!(r_ok.body(), &payload);
+
+        // Range request -> 206 Partial Content
+        let r_range = handle_pbx_request(
+            &allowed,
+            &uri,
+            Some("bytes=10-19"),
+            "http://tauri.localhost",
+        );
+        assert_eq!(r_range.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            r_range.headers().get(header::CONTENT_RANGE).unwrap(),
+            "bytes 10-19/100"
+        );
+        assert_eq!(r_range.body(), &payload[10..=19]);
+    }
 }

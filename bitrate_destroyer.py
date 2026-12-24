@@ -175,6 +175,53 @@ PRESETS: dict[str, DegradationPreset] = {
 }
 
 
+def _load_shared_presets() -> None:
+    """Sync CLI preset parameters from sibling presets.json when present."""
+    catalog_path = Path(__file__).with_name("presets.json")
+    if not catalog_path.is_file():
+        return
+    try:
+        raw = json.loads(catalog_path.read_text(encoding="utf-8"))
+        for entry in raw.get("presets", []):
+            pid = entry.get("id")
+            if pid not in PRESETS:
+                continue
+            PRESETS[pid] = DegradationPreset(
+                name=pid,
+                description=str(entry.get("description", PRESETS[pid].description)),
+                sample_rate=int(entry.get("sample_rate", 8000)),
+                highpass_hz=int(entry.get("highpass_hz", 380)),
+                lowpass_hz=int(entry.get("lowpass_hz", 2950)),
+                peak1_hz=int(entry.get("peak1_hz", 1200)),
+                peak1_q=float(entry.get("peak1_q", 1.1)),
+                peak1_gain_db=float(entry.get("peak1_gain_db", 7.5)),
+                peak2_hz=int(entry.get("peak2_hz", 2150)),
+                peak2_q=float(entry.get("peak2_q", 1.4)),
+                peak2_gain_db=float(entry.get("peak2_gain_db", 5.0)),
+                agc_threshold_db=float(entry.get("agc_threshold_db", -26.0)),
+                agc_ratio=float(entry.get("agc_ratio", 12.0)),
+                agc_attack_ms=float(entry.get("agc_attack_ms", 2.0)),
+                agc_release_ms=float(entry.get("agc_release_ms", 50.0)),
+                agc_makeup_db=float(entry.get("agc_makeup_db", 1.5)),
+                hiss_amplitude=float(entry.get("hiss_amplitude", 0.005)),
+                hum_freq_hz=int(entry.get("hum_freq_hz", 150)),
+                hum_amplitude=float(entry.get("hum_amplitude", 0.0025)),
+                overdrive_db=float(entry.get("overdrive_db", 6.0)),
+                crush_bits=int(entry.get("crush_bits", 6)),
+                use_alaw=bool(entry.get("use_alaw", True)),
+                g726_bits=int(entry.get("g726_bits", 2)),
+                use_gsm=bool(entry.get("use_gsm", False)),
+                amr_bitrate=str(entry.get("amr_bitrate", "4.75k")),
+                mp3_bitrate=str(entry.get("mp3_bitrate", "8k")),
+            )
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        # Standalone fallback: keep built-in PRESETS unchanged.
+        return
+
+
+_load_shared_presets()
+
+
 @dataclass(frozen=True)
 class AudioStats:
     """Probed media metadata for summary reporting."""
@@ -874,54 +921,103 @@ def destroy_audio_file(
             f"Failed to create output directory '{resolved_output.parent}': {exc}"
         ) from exc
 
-    with tempfile.TemporaryDirectory(prefix="bitrate_destroyer_") as tmp:
-        work_dir = Path(tmp)
-        commands, warnings = plan_pipeline_commands(
-            ffmpeg_bin=ffmpeg_exe,
-            input_path=resolved_input,
-            output_path=resolved_output,
-            work_dir=work_dir,
-            preset=preset,
-            encoders=encoders,
-            duration_hint_sec=in_stats.duration_sec,
-            loop_seconds=loop_seconds,
-            loops=loops,
-            strict_codecs=strict_codecs,
-            title_tag=f"{input_path.stem} [{preset.name} {preset.mp3_bitrate}]",
-            output_format=output_format,
-            bitrate_only=bitrate_only,
-            chime_every=chime_every,
-        )
-
-        if dry_run:
+    if dry_run:
+        with tempfile.TemporaryDirectory(prefix="bitrate_destroyer_") as tmp:
+            commands, warnings = plan_pipeline_commands(
+                ffmpeg_bin=ffmpeg_exe,
+                input_path=resolved_input,
+                output_path=resolved_output,
+                work_dir=Path(tmp),
+                preset=preset,
+                encoders=encoders,
+                duration_hint_sec=in_stats.duration_sec,
+                loop_seconds=loop_seconds,
+                loops=loops,
+                strict_codecs=strict_codecs,
+                title_tag=f"{input_path.stem} [{preset.name} {preset.mp3_bitrate}]",
+                output_format=output_format,
+                bitrate_only=bitrate_only,
+                chime_every=chime_every,
+            )
             for idx, cmd in enumerate(commands, start=1):
                 print(f"[dry-run stage {idx}/{len(commands)}] { _format_cmd(cmd) }")
             return in_stats, None, warnings
 
-        for idx, cmd in enumerate(commands, start=1):
-            if verbose:
-                print(
-                    f"[stage {idx}/{len(commands)}] { _format_cmd(cmd) }",
-                    file=sys.stderr,
-                )
-            try:
-                proc = subprocess.run(
-                    cmd,
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                    timeout=stage_timeout_sec,
-                )
-            except subprocess.TimeoutExpired as exc:
-                raise BitrateDestroyerError(
-                    f"FFmpeg timed out at stage {idx}/{len(commands)} after {stage_timeout_sec:.0f}s."
-                ) from exc
-            if proc.returncode != 0:
-                raise BitrateDestroyerError(
-                    f"FFmpeg failed at stage {idx}/{len(commands)}:\n{proc.stderr.strip()}"
-                )
+    # Transaction-style output: encode into a temp file in the destination directory,
+    # verify it with ffprobe, then atomically replace resolved_output.
+    staged_path: Path | None = None
+    committed = False
+    try:
+        try:
+            with tempfile.NamedTemporaryFile(
+                dir=resolved_output.parent,
+                prefix=".bitrate_destroyer_",
+                suffix=resolved_output.suffix or f".{output_format}",
+                delete=False,
+            ) as staged_file:
+                staged_path = Path(staged_file.name)
+        except OSError as exc:
+            raise BitrateDestroyerError(
+                f"Failed to create staged output file in '{resolved_output.parent}': {exc}"
+            ) from exc
 
-    out_stats = probe_audio(ffprobe_exe, resolved_output)
+        with tempfile.TemporaryDirectory(prefix="bitrate_destroyer_") as tmp:
+            work_dir = Path(tmp)
+            commands, warnings = plan_pipeline_commands(
+                ffmpeg_bin=ffmpeg_exe,
+                input_path=resolved_input,
+                output_path=staged_path,
+                work_dir=work_dir,
+                preset=preset,
+                encoders=encoders,
+                duration_hint_sec=in_stats.duration_sec,
+                loop_seconds=loop_seconds,
+                loops=loops,
+                strict_codecs=strict_codecs,
+                title_tag=f"{input_path.stem} [{preset.name} {preset.mp3_bitrate}]",
+                output_format=output_format,
+                bitrate_only=bitrate_only,
+                chime_every=chime_every,
+            )
+
+            for idx, cmd in enumerate(commands, start=1):
+                if verbose:
+                    print(
+                        f"[stage {idx}/{len(commands)}] { _format_cmd(cmd) }",
+                        file=sys.stderr,
+                    )
+                try:
+                    proc = subprocess.run(
+                        cmd,
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                        timeout=stage_timeout_sec,
+                    )
+                except subprocess.TimeoutExpired as exc:
+                    raise BitrateDestroyerError(
+                        f"FFmpeg timed out at stage {idx}/{len(commands)} after {stage_timeout_sec:.0f}s."
+                    ) from exc
+                if proc.returncode != 0:
+                    raise BitrateDestroyerError(
+                        f"FFmpeg failed at stage {idx}/{len(commands)}:\n{proc.stderr.strip()}"
+                    )
+
+        out_stats = probe_audio(ffprobe_exe, staged_path)
+        try:
+            os.replace(staged_path, resolved_output)
+            committed = True
+        except OSError as exc:
+            raise BitrateDestroyerError(
+                f"Failed to commit output file '{resolved_output}': {exc}"
+            ) from exc
+    finally:
+        if staged_path is not None and not committed:
+            try:
+                staged_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
     return in_stats, out_stats, warnings
 
 

@@ -221,6 +221,76 @@ class BitrateDestroyerTests(unittest.TestCase):
         )
         self.assertEqual(rc, 1)
 
+    def test_amr_fallback_path_and_strict_mode(self) -> None:
+        # Simulate FFmpeg without libopencore_amrnb -> falls back to libgsm with warning
+        cmds, warnings = bd.plan_pipeline_commands(
+            ffmpeg_bin="ffmpeg",
+            input_path=self.sample_wav,
+            output_path=self.work / "fallback_amr.mp3",
+            work_dir=self.work,
+            preset=bd.PRESETS["dvla-dwp"],
+            encoders={"pcm_alaw", "g726", "libgsm", "libmp3lame"},
+        )
+        self.assertTrue(any("libopencore_amrnb" in w for w in warnings))
+        self.assertTrue(any("libgsm" in part for cmd in cmds for part in cmd))
+
+        # strict_codecs=True raises cleanly when libopencore_amrnb is missing
+        with self.assertRaises(bd.BitrateDestroyerError):
+            bd.plan_pipeline_commands(
+                ffmpeg_bin="ffmpeg",
+                input_path=self.sample_wav,
+                output_path=self.work / "strict_amr.mp3",
+                work_dir=self.work,
+                preset=bd.PRESETS["dvla-dwp"],
+                encoders={"pcm_alaw", "g726", "libmp3lame"},
+                strict_codecs=True,
+            )
+
+    def test_python_presets_match_shared_presets_json(self) -> None:
+        import json
+
+        catalog_path = Path(bd.__file__).with_name("presets.json")
+        self.assertTrue(catalog_path.is_file())
+        data = json.loads(catalog_path.read_text(encoding="utf-8"))
+        by_id = {entry["id"]: entry for entry in data["presets"]}
+        for name, preset in bd.PRESETS.items():
+            self.assertIn(name, by_id)
+            self.assertEqual(preset.mp3_bitrate, by_id[name]["mp3_bitrate"])
+            self.assertEqual(preset.highpass_hz, by_id[name]["highpass_hz"])
+            self.assertEqual(preset.lowpass_hz, by_id[name]["lowpass_hz"])
+
+    def test_corrupt_media_and_missing_stream_leave_no_partial_output(self) -> None:
+        from unittest.mock import patch
+
+        corrupt = self.work / "corrupt.mp3"
+        corrupt.write_bytes(b"not valid audio data")
+        out_mp3 = self.work / "should_not_exist.mp3"
+        with self.assertRaises(bd.BitrateDestroyerError):
+            bd.destroy_audio_file(corrupt, out_mp3, bd.PRESETS["dvla-dwp"])
+        self.assertFalse(out_mp3.exists())
+        self.assertEqual(list(self.work.glob(".bitrate_destroyer_*")), [])
+
+        empty_streams = subprocess.CompletedProcess(
+            args=["ffprobe"], returncode=0, stdout='{"streams":[]}', stderr=""
+        )
+        with patch("bitrate_destroyer.subprocess.run", return_value=empty_streams):
+            with self.assertRaises(bd.BitrateDestroyerError):
+                bd.probe_audio("ffprobe", self.sample_wav)
+
+        bad_json = subprocess.CompletedProcess(
+            args=["ffprobe"], returncode=0, stdout="{not-json", stderr=""
+        )
+        with patch("bitrate_destroyer.subprocess.run", return_value=bad_json):
+            with self.assertRaises(bd.BitrateDestroyerError):
+                bd.probe_audio("ffprobe", self.sample_wav)
+
+        with patch(
+            "bitrate_destroyer.subprocess.run",
+            side_effect=subprocess.TimeoutExpired(cmd="ffprobe", timeout=1),
+        ):
+            with self.assertRaises(bd.BitrateDestroyerError):
+                bd.probe_audio("ffprobe", self.sample_wav, timeout_sec=1)
+
 
 if __name__ == "__main__":
     unittest.main()

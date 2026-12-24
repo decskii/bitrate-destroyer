@@ -14,14 +14,14 @@ use axum::response::{Html, IntoResponse, Json, Response};
 use axum::routing::{get, post};
 use axum::Router;
 use bitrate_destroyer_core::{
-    all_presets, check_ffmpeg_health, destroy_audio_file_with_progress, find_binary, probe_audio,
-    resolve_output_path, DestroyOptions, DestroyResult, StageProgress,
+    all_presets, check_ffmpeg_health, destroy_audio_file_with_control, find_binary, probe_audio,
+    resolve_output_path, DestroyOptions, DestroyResult, DestroyerError, StageProgress,
 };
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use tempfile::TempDir;
 use tokio::io::AsyncWriteExt;
@@ -49,6 +49,7 @@ struct AppState {
     job_order: RwLock<VecDeque<String>>,
     next_id: AtomicU64,
     current_stage: RwLock<Option<StageProgress>>,
+    cancel_flag: Arc<AtomicBool>,
     allowed_host: Option<String>,
 }
 
@@ -256,6 +257,14 @@ async fn js_handler() -> impl IntoResponse {
 async fn stage_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let stage = state.current_stage.read().ok().and_then(|g| g.clone());
     Json(stage)
+}
+
+async fn cancel_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    state.cancel_flag.store(true, Ordering::Relaxed);
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "cancelled": true })),
+    )
 }
 
 async fn presets_handler() -> impl IntoResponse {
@@ -478,6 +487,8 @@ async fn handle_process(
     let out_dir = job_dir.join("out");
     let opts_clone = options.clone();
     let state_for_progress = Arc::clone(&state);
+    let cancel_arc = state.cancel_flag.clone();
+    cancel_arc.store(false, Ordering::Relaxed);
 
     let res = tokio::task::spawn_blocking(move || {
         let has_video = if opts_clone.preserve_video {
@@ -501,16 +512,22 @@ async fn handle_process(
             .and_then(|s| s.to_str())
             .unwrap_or("destroyed.mp3")
             .to_string();
-        let result =
-            destroy_audio_file_with_progress(&in_clone, &output_path, &opts_clone, |progress| {
+        let result = destroy_audio_file_with_control(
+            &in_clone,
+            &output_path,
+            &opts_clone,
+            Some(&cancel_arc),
+            |progress| {
                 if let Ok(mut g) = state_for_progress.current_stage.write() {
                     *g = Some(progress);
                 }
-            })?;
+            },
+        );
         if let Ok(mut g) = state_for_progress.current_stage.write() {
             *g = None;
         }
-        Ok::<_, bitrate_destroyer_core::DestroyerError>((output_path, download_name, result))
+        let result = result?;
+        Ok::<_, DestroyerError>((output_path, download_name, result))
     })
     .await;
 
@@ -533,16 +550,30 @@ async fn handle_process(
             evict_old_jobs(&state);
             (StatusCode::OK, Json(WebDestroyResponse { job_id, result })).into_response()
         }
-        Ok(Err(e)) => (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
-            .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
-            .into_response(),
+        Ok(Err(DestroyerError::Cancelled)) => {
+            let _ = std::fs::remove_dir_all(&job_dir);
+            (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({ "error": "Processing cancelled." })),
+            )
+                .into_response()
+        }
+        Ok(Err(e)) => {
+            let _ = std::fs::remove_dir_all(&job_dir);
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+                .into_response()
+        }
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&job_dir);
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -660,6 +691,7 @@ pub fn build_router(allowed_host: Option<String>) -> std::io::Result<Router> {
         job_order: RwLock::new(VecDeque::new()),
         next_id: AtomicU64::new(0),
         current_stage: RwLock::new(None),
+        cancel_flag: Arc::new(AtomicBool::new(false)),
         allowed_host,
     });
 
@@ -670,6 +702,7 @@ pub fn build_router(allowed_host: Option<String>) -> std::io::Result<Router> {
         .route("/api/presets", get(presets_handler))
         .route("/api/health", get(health_handler))
         .route("/api/stage", get(stage_handler))
+        .route("/api/cancel", post(cancel_handler))
         .route("/api/destroy", post(destroy_handler))
         .route("/api/preview", post(preview_handler))
         .route("/api/audio/{job_id}/{kind}", get(audio_handler))
