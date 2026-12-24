@@ -1,0 +1,177 @@
+from __future__ import annotations
+
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+import bitrate_destroyer as bd
+
+
+@unittest.skipUnless(
+    shutil.which("ffmpeg") and shutil.which("ffprobe"),
+    "ffmpeg and ffprobe are required for integration tests",
+)
+class BitrateDestroyerTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp_dir = tempfile.TemporaryDirectory()
+        self.work = Path(self.tmp_dir.name)
+        self.sample_wav = self.work / "test_melody.wav"
+        # Synthesize a 4-second stereo 44.1 kHz two-tone baroque-interval test file (E5 + G#5)
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=659.25:sample_rate=44100:duration=4",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=830.61:sample_rate=44100:duration=4",
+                "-filter_complex",
+                "[0:a][1:a]amerge=inputs=2,volume=-6dB",
+                "-c:a",
+                "pcm_s16le",
+                str(self.sample_wav),
+            ],
+            check=True,
+        )
+
+    def tearDown(self) -> None:
+        self.tmp_dir.cleanup()
+
+    def test_default_dvla_dwp_preset_produces_8kbps_mono_mp3(self) -> None:
+        out_mp3 = self.work / "out_8k.mp3"
+        rc = bd.main([str(self.sample_wav), "-o", str(out_mp3)])
+        self.assertEqual(rc, 0)
+        self.assertTrue(out_mp3.is_file())
+
+        stats = bd.probe_audio("ffprobe", out_mp3)
+        self.assertEqual(stats.codec_name, "mp3")
+        self.assertEqual(stats.sample_rate, 8000)
+        self.assertEqual(stats.channels, 1)
+        self.assertLessEqual(stats.bitrate_bps, 64_000)
+        # Stream bitrate should be ~8 kbps (allow small container/ID3 overhead)
+        self.assertLessEqual(stats.bitrate_bps, 12_000)
+        self.assertGreater(stats.duration_sec, 3.5)
+
+    def test_custom_bitrate_and_presets(self) -> None:
+        for preset_name, target_br in (("office-pbx", "32k"), ("nuclear", "8k")):
+            out_mp3 = self.work / f"out_{preset_name}.mp3"
+            rc = bd.main(
+                [
+                    str(self.sample_wav),
+                    "-p",
+                    preset_name,
+                    "-b",
+                    target_br,
+                    "--no-hum",
+                    "--no-hiss",
+                    "-o",
+                    str(out_mp3),
+                ]
+            )
+            self.assertEqual(rc, 0)
+            stats = bd.probe_audio("ffprobe", out_mp3)
+            self.assertEqual(stats.channels, 1)
+            self.assertLessEqual(stats.bitrate_bps, 64_000)
+
+    def test_loop_seconds_trims_and_repeats(self) -> None:
+        out_mp3 = self.work / "looped.mp3"
+        rc = bd.main(
+            [
+                str(self.sample_wav),
+                "--loop-seconds",
+                "1.5",
+                "--loops",
+                "3",
+                "-o",
+                str(out_mp3),
+            ]
+        )
+        self.assertEqual(rc, 0)
+        stats = bd.probe_audio("ffprobe", out_mp3)
+        # 1.5s * 3 loops = ~4.5s
+        self.assertAlmostEqual(stats.duration_sec, 4.5, delta=0.35)
+
+    def test_fallback_when_optional_codecs_unavailable(self) -> None:
+        # Simulate a minimal FFmpeg build with only pcm_s16le + libmp3lame
+        minimal_encoders = {"pcm_s16le", "libmp3lame"}
+        cmds, warnings = bd.plan_pipeline_commands(
+            ffmpeg_bin="ffmpeg",
+            input_path=self.sample_wav,
+            output_path=self.work / "fallback.mp3",
+            work_dir=self.work,
+            preset=bd.PRESETS["dvla-dwp"],
+            encoders=minimal_encoders,
+        )
+        self.assertEqual(len(cmds), 2)  # stage 1 PCM + stage 2 MP3
+        self.assertGreaterEqual(len(warnings), 2)
+
+    def test_dry_run_does_not_write_file(self) -> None:
+        out_mp3 = self.work / "never_created.mp3"
+        rc = bd.main([str(self.sample_wav), "-o", str(out_mp3), "--dry-run"])
+        self.assertEqual(rc, 0)
+        self.assertFalse(out_mp3.exists())
+
+    def test_bitrate_only_skips_codec_chain(self) -> None:
+        out_mp3 = self.work / "plain_8k.mp3"
+        rc = bd.main(
+            [str(self.sample_wav), "--bitrate-only", "-b", "8k", "-o", str(out_mp3)]
+        )
+        self.assertEqual(rc, 0)
+        stats = bd.probe_audio("ffprobe", out_mp3)
+        self.assertEqual(stats.codec_name, "mp3")
+        self.assertEqual(stats.channels, 1)
+        self.assertLessEqual(stats.bitrate_bps, 12_000)
+
+        cmds, _ = bd.plan_pipeline_commands(
+            ffmpeg_bin="ffmpeg",
+            input_path=self.sample_wav,
+            output_path=out_mp3,
+            work_dir=self.work,
+            preset=bd.PRESETS["dvla-dwp"],
+            encoders={"libmp3lame", "pcm_alaw", "g726", "libopencore_amrnb"},
+            bitrate_only=True,
+        )
+        self.assertEqual(len(cmds), 1)
+
+    def test_chime_every_generates_valid_output(self) -> None:
+        out_mp3 = self.work / "chimed.mp3"
+        rc = bd.main(
+            [str(self.sample_wav), "--chime-every", "1.5", "-o", str(out_mp3)]
+        )
+        self.assertEqual(rc, 0)
+        stats = bd.probe_audio("ffprobe", out_mp3)
+        self.assertEqual(stats.codec_name, "mp3")
+        self.assertGreater(stats.duration_sec, 3.5)
+
+    def test_output_format_wav(self) -> None:
+        out_wav = self.work / "out_alaw.wav"
+        rc = bd.main([str(self.sample_wav), "-f", "wav", "-o", str(out_wav)])
+        self.assertEqual(rc, 0)
+        stats = bd.probe_audio("ffprobe", out_wav)
+        self.assertEqual(stats.codec_name, "pcm_alaw")
+        self.assertEqual(stats.channels, 1)
+        self.assertEqual(stats.sample_rate, 8000)
+
+    def test_output_format_amr(self) -> None:
+        if "libopencore_amrnb" not in bd.get_available_encoders("ffmpeg"):
+            self.skipTest("FFmpeg build lacks libopencore_amrnb encoder")
+        out_amr = self.work / "out_vocoder.amr"
+        rc = bd.main([str(self.sample_wav), "-f", "amr", "-o", str(out_amr)])
+        self.assertEqual(rc, 0)
+        amr_stats = bd.probe_audio("ffprobe", out_amr)
+        self.assertEqual(amr_stats.codec_name, "amr_nb")
+        self.assertEqual(amr_stats.channels, 1)
+        self.assertEqual(amr_stats.sample_rate, 8000)
+
+
+if __name__ == "__main__":
+    unittest.main()
