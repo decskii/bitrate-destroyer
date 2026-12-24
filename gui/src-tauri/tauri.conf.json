@@ -1,0 +1,34 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "HOLD-LINE 2006",
+  "version": "1.0.0",
+  "identifier": "dev.bitratedestroyer.holdline2006",
+  "build": {
+    "frontendDist": "../ui"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "title": "HOLD-LINE 2006 — Bitrate Destroyer PBX",
+        "width": 980,
+        "height": 780,
+        "minWidth": 720,
+        "minHeight": 620,
+        "resizable": true,
+        "dragDropEnabled": true
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self'; media-src 'self' pbx: http://pbx.localhost blob:; connect-src 'self' pbx: http://pbx.localhost; img-src 'self' data: blob:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "icon": [
+      "icons/icon.png",
+      "icons/icon.ico"
+    ]
+  }
+}

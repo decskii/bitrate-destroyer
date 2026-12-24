@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass, replace
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -21,6 +22,12 @@ import subprocess
 import sys
 import tempfile
 from typing import Sequence
+
+DEFAULT_PROBE_TIMEOUT_SEC = 60.0
+DEFAULT_STAGE_TIMEOUT_SEC = 600.0
+MAX_LOOPS = 1000
+MIN_OVERDRIVE_DB = -24.0
+MAX_OVERDRIVE_DB = 36.0
 
 VALID_MP3_BITRATES = ("8k", "16k", "24k", "32k", "40k", "48k", "56k", "64k")
 VALID_OUTPUT_FORMATS = ("mp3", "amr", "wav")
@@ -200,14 +207,22 @@ def find_binary(name: str, explicit_path: str | None = None) -> str:
     return resolved
 
 
-def get_available_encoders(ffmpeg_bin: str) -> set[str]:
+def get_available_encoders(
+    ffmpeg_bin: str, timeout_sec: float = DEFAULT_PROBE_TIMEOUT_SEC
+) -> set[str]:
     """Query `ffmpeg -encoders` and return the set of supported audio encoder names."""
-    proc = subprocess.run(
-        [ffmpeg_bin, "-hide_banner", "-encoders"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    try:
+        proc = subprocess.run(
+            [ffmpeg_bin, "-hide_banner", "-encoders"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=timeout_sec,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise BitrateDestroyerError(
+            f"Timed out querying FFmpeg encoders after {timeout_sec:.0f}s."
+        ) from exc
     if proc.returncode != 0:
         raise BitrateDestroyerError(
             f"Failed to query FFmpeg encoders: {proc.stderr.strip()}"
@@ -221,31 +236,45 @@ def get_available_encoders(ffmpeg_bin: str) -> set[str]:
     return encoders
 
 
-def probe_audio(ffprobe_bin: str, path: Path) -> AudioStats:
+def probe_audio(
+    ffprobe_bin: str, path: Path, timeout_sec: float = DEFAULT_PROBE_TIMEOUT_SEC
+) -> AudioStats:
     """Probe duration, stream codec, sample rate, channels, and bitrate via ffprobe."""
-    proc = subprocess.run(
-        [
-            ffprobe_bin,
-            "-v",
-            "error",
-            "-select_streams",
-            "a:0",
-            "-show_entries",
-            "stream=codec_name,sample_rate,channels,bit_rate:format=duration,size,bit_rate",
-            "-of",
-            "json",
-            str(path),
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    resolved = path.resolve()
+    try:
+        proc = subprocess.run(
+            [
+                ffprobe_bin,
+                "-v",
+                "error",
+                "-select_streams",
+                "a:0",
+                "-show_entries",
+                "stream=codec_name,sample_rate,channels,bit_rate:format=duration,size,bit_rate",
+                "-of",
+                "json",
+                str(resolved),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=timeout_sec,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise BitrateDestroyerError(
+            f"ffprobe timed out on '{path}' after {timeout_sec:.0f}s."
+        ) from exc
     if proc.returncode != 0:
         raise BitrateDestroyerError(
             f"ffprobe failed on '{path}': {proc.stderr.strip()}"
         )
 
-    data = json.loads(proc.stdout or "{}")
+    try:
+        data = json.loads(proc.stdout or "{}")
+    except json.JSONDecodeError as exc:
+        raise BitrateDestroyerError(
+            f"ffprobe returned invalid JSON for '{path}': {exc}"
+        ) from exc
     streams = data.get("streams") or []
     if not streams:
         raise BitrateDestroyerError(f"No audio stream found in '{path}'.")
@@ -794,24 +823,27 @@ def destroy_audio_file(
     output_format: str = "mp3",
     bitrate_only: bool = False,
     chime_every: float | None = None,
+    stage_timeout_sec: float = DEFAULT_STAGE_TIMEOUT_SEC,
 ) -> tuple[AudioStats | None, AudioStats | None, list[str]]:
     """Run the full hold-music degradation cascade on a single input audio/video file."""
     if not input_path.is_file():
         raise BitrateDestroyerError(f"Input file does not exist: '{input_path}'")
 
+    resolved_input = input_path.resolve()
+    resolved_output = output_path.resolve()
     ffmpeg_exe = find_binary("ffmpeg", ffmpeg_bin)
     ffprobe_exe = find_binary("ffprobe", ffprobe_bin)
     encoders = get_available_encoders(ffmpeg_exe)
-    in_stats = probe_audio(ffprobe_exe, input_path)
+    in_stats = probe_audio(ffprobe_exe, resolved_input)
 
-    output_path.parent.mkdir(parents=True, exist_ok=True)
+    resolved_output.parent.mkdir(parents=True, exist_ok=True)
 
     with tempfile.TemporaryDirectory(prefix="bitrate_destroyer_") as tmp:
         work_dir = Path(tmp)
         commands, warnings = plan_pipeline_commands(
             ffmpeg_bin=ffmpeg_exe,
-            input_path=input_path,
-            output_path=output_path,
+            input_path=resolved_input,
+            output_path=resolved_output,
             work_dir=work_dir,
             preset=preset,
             encoders=encoders,
@@ -836,13 +868,24 @@ def destroy_audio_file(
                     f"[stage {idx}/{len(commands)}] { _format_cmd(cmd) }",
                     file=sys.stderr,
                 )
-            proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=stage_timeout_sec,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise BitrateDestroyerError(
+                    f"FFmpeg timed out at stage {idx}/{len(commands)} after {stage_timeout_sec:.0f}s."
+                ) from exc
             if proc.returncode != 0:
                 raise BitrateDestroyerError(
                     f"FFmpeg failed at stage {idx}/{len(commands)}:\n{proc.stderr.strip()}"
                 )
 
-    out_stats = probe_audio(ffprobe_exe, output_path)
+    out_stats = probe_audio(ffprobe_exe, resolved_output)
     return in_stats, out_stats, warnings
 
 
@@ -1060,12 +1103,23 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
 
-    if args.loop_seconds is not None and args.loop_seconds <= 0:
-        parser.error("--loop-seconds must be greater than 0.")
-    if args.loops < 1:
-        parser.error("--loops must be at least 1.")
-    if args.chime_every is not None and args.chime_every <= 0:
-        parser.error("--chime-every must be greater than 0.")
+    if args.loop_seconds is not None and (
+        not math.isfinite(args.loop_seconds) or args.loop_seconds <= 0
+    ):
+        parser.error("--loop-seconds must be a finite number greater than 0.")
+    if args.loops < 1 or args.loops > MAX_LOOPS:
+        parser.error(f"--loops must be between 1 and {MAX_LOOPS}.")
+    if args.chime_every is not None and (
+        not math.isfinite(args.chime_every) or args.chime_every <= 0
+    ):
+        parser.error("--chime-every must be a finite number greater than 0.")
+    if args.overdrive_db is not None and (
+        not math.isfinite(args.overdrive_db)
+        or not (MIN_OVERDRIVE_DB <= args.overdrive_db <= MAX_OVERDRIVE_DB)
+    ):
+        parser.error(
+            f"--overdrive-db must be a finite number between {MIN_OVERDRIVE_DB} and {MAX_OVERDRIVE_DB}."
+        )
 
     preset = apply_cli_overrides(PRESETS[args.preset], args)
     multi = len(args.inputs) > 1

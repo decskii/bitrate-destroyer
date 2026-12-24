@@ -1,0 +1,23 @@
+[package]
+name = "bitrate-destroyer-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "HOLD-LINE 2006 — Tauri desktop & local web GUI for bitrate-destroyer."
+
+[lib]
+name = "bitrate_destroyer_gui_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+bitrate-destroyer-core = { path = "../crates/bitrate-destroyer-core" }
+bitrate-destroyer-web = { path = "../crates/bitrate-destroyer-web" }
+rfd = "0.15"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = [] }
+tokio = { version = "1", features = ["rt-multi-thread"] }
+url = "2"

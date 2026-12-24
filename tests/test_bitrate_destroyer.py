@@ -172,6 +172,26 @@ class BitrateDestroyerTests(unittest.TestCase):
         self.assertEqual(amr_stats.channels, 1)
         self.assertEqual(amr_stats.sample_rate, 8000)
 
+    def test_rejects_non_finite_and_unbounded_numeric_cli_args(self) -> None:
+        for bad_args in (
+            [str(self.sample_wav), "--loop-seconds", "nan"],
+            [str(self.sample_wav), "--chime-every", "inf"],
+            [str(self.sample_wav), "--overdrive-db", "nan"],
+            [str(self.sample_wav), "--overdrive-db", "999"],
+            [str(self.sample_wav), "--loops", "999999"],
+        ):
+            with self.assertRaises(SystemExit) as ctx:
+                bd.main(bad_args)
+            self.assertEqual(ctx.exception.code, 2)
+
+    def test_handles_leading_dash_filename_safely(self) -> None:
+        dash_input = self.work / "-dash_track.wav"
+        shutil.copy(self.sample_wav, dash_input)
+        out_mp3 = self.work / "dash_out.mp3"
+        rc = bd.main([str(dash_input), "--bitrate-only", "-o", str(out_mp3)])
+        self.assertEqual(rc, 0)
+        self.assertTrue(out_mp3.is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

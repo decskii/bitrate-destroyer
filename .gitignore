@@ -10,3 +10,5 @@ venv/
 .ruff_cache/
 .DS_Store
 Thumbs.db
+gui/target/
+gui/src-tauri/gen/schemas/
