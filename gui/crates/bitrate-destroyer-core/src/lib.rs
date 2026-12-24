@@ -1675,11 +1675,23 @@ where
             .stderr(Stdio::piped());
 
         let mut child = cmd.spawn()?;
-        let stderr_handle = child.stderr.take().map(|stderr| {
+        let stderr_handle = child.stderr.take().map(|mut stderr| {
             std::thread::spawn(move || {
-                let mut buf = Vec::new();
-                let _ = stderr.take(MAX_STDERR_BYTES as u64).read_to_end(&mut buf);
-                String::from_utf8_lossy(&buf).into_owned()
+                let mut captured = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    match stderr.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if captured.len() < MAX_STDERR_BYTES {
+                                let remaining = MAX_STDERR_BYTES - captured.len();
+                                captured.extend_from_slice(&chunk[..n.min(remaining)]);
+                            }
+                            // Continue draining to EOF even after cap so FFmpeg never blocks on a full pipe.
+                        }
+                    }
+                }
+                String::from_utf8_lossy(&captured).into_owned()
             })
         });
 
