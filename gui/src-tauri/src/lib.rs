@@ -40,6 +40,43 @@ async fn probe_file(
 }
 
 #[tauri::command]
+async fn expand_paths(paths: Vec<String>) -> Result<Vec<String>, String> {
+    tokio::task::spawn_blocking(move || {
+        const MEDIA_EXTS: &[&str] = &[
+            "mp3", "wav", "flac", "ogg", "m4a", "aac", "opus", "wma", "amr", "aiff", "mp4",
+            "mkv", "webm", "mov", "avi", "m4v",
+        ];
+        let mut out = Vec::new();
+        for raw in paths {
+            let p = PathBuf::from(&raw);
+            if p.is_file() {
+                out.push(p.display().to_string());
+            } else if p.is_dir() {
+                if let Ok(entries) = std::fs::read_dir(&p) {
+                    let mut dir_files: Vec<PathBuf> = entries
+                        .flatten()
+                        .map(|e| e.path())
+                        .filter(|child| {
+                            child.is_file()
+                                && child
+                                    .extension()
+                                    .and_then(|e| e.to_str())
+                                    .map(|e| MEDIA_EXTS.contains(&e.to_ascii_lowercase().as_str()))
+                                    .unwrap_or(false)
+                        })
+                        .collect();
+                    dir_files.sort();
+                    out.extend(dir_files.into_iter().map(|c| c.display().to_string()));
+                }
+            }
+        }
+        out
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn pick_files() -> Result<Vec<String>, String> {
     tokio::task::spawn_blocking(|| {
         let files = rfd::FileDialog::new()
@@ -260,6 +297,7 @@ pub fn run() {
             get_presets,
             check_health,
             probe_file,
+            expand_paths,
             pick_files,
             pick_interruption_file,
             pick_folder,

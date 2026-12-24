@@ -589,6 +589,32 @@ body {
   cursor: not-allowed;
 }
 
+.queue-header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.selected-only-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-weight: 700;
+  color: #2f2c26;
+  cursor: pointer;
+}
+
+.control-dimmed {
+  opacity: 0.42;
+  pointer-events: none;
+}
+
+.destroy-btn.cancel-mode {
+  background: linear-gradient(180deg, #5c636b 0%, #3a3f46 100%);
+  border-color: #1f2226;
+  box-shadow: inset 0 2px 0 rgba(255, 255, 255, 0.2), 0 4px 0 #1c1f23;
+}
+
 /* Visual Waveform Trim / Loop Selector */
 .waveform-section {
   margin-top: 12px;

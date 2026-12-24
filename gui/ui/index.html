@@ -116,7 +116,13 @@
         <div id="queue-section" class="queue-section hidden">
           <div class="panel-label">
             <span id="queue-title">CALLER QUEUE (0)</span>
-            <button id="btn-clear-queue" class="link-btn danger" type="button">Hang Up All</button>
+            <div class="queue-header-actions">
+              <label id="selected-only-wrap" class="selected-only-label hidden" title="Only destroy the currently selected caller instead of the full queue">
+                <input type="checkbox" id="opt-selected-only" />
+                <span>Selected only</span>
+              </label>
+              <button id="btn-clear-queue" class="link-btn danger" type="button">Hang Up All</button>
+            </div>
           </div>
           <ul id="queue-list" class="queue-list"></ul>
         </div>

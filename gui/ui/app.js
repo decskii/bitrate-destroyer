@@ -59,10 +59,13 @@
   let callerQueue = []; // { id, name, path?, file?, status, error?, result?, originalUrl?, destroyedUrl?, jobId? }
   let activeCallerId = null;
   let isProcessing = false;
+  let cancelRequested = false;
+  let webStagePollInterval = null;
   let holdTimerInterval = null;
   let holdSeconds = 0;
   let quipInterval = null;
   let activeChannel = "b"; // "a" = original, "b" = destroyed
+  let monitorTrimOffsetSec = 0;
   let waveformDurationSec = 0;
   let waveformStartSec = 0;
   let waveformEndSec = 0;
@@ -172,6 +175,11 @@
     async pickFiles() {
       if (isTauri) return window.__TAURI__.core.invoke("pick_files");
       return null;
+    },
+
+    async expandPaths(paths) {
+      if (isTauri) return window.__TAURI__.core.invoke("expand_paths", { paths });
+      return paths;
     },
 
     async pickFolder() {
@@ -423,14 +431,46 @@
     readout.className = `signal-readout ${info.cls}`;
   }
 
-  function gatherOptions() {
+  function syncControlStates() {
+    const bitrateOnly = $("opt-bitrate-only").checked;
+    const keepVideo = $("opt-keep-video").checked;
+    const loopEnabled = $("opt-loop-enable").checked;
+    const fmt = $("adv-format").value;
+
+    // Plain Bitrate Only disables Signal Bars & DSP torture controls
+    $("signal-bars").parentElement.classList.toggle("control-dimmed", bitrateOnly);
+    ["adv-g726", "adv-amr", "adv-overdrive", "adv-crush", "adv-gsm", "adv-no-hiss", "adv-no-hum"].forEach(
+      (id) => {
+        const el = $(id);
+        if (el) el.disabled = bitrateOnly;
+      }
+    );
+
+    // Keep Video Track outputs MP4 container
+    $("adv-format").disabled = keepVideo;
+    $("adv-format").title = keepVideo ? "Disabled while Keep Video Track (MP4) is active" : "";
+
+    // MP3 Bitrate only applies to MP3 (or Keep Video which encodes MP3 before remux)
+    $("adv-bitrate").disabled = !keepVideo && fmt !== "mp3";
+
+    // When Abrupt Loop is enabled, loop duration controls length while Waveform Start still works
+    $("wf-end").disabled = loopEnabled;
+  }
+
+  function gatherOptions(targetItem = null) {
     const chimeEnabled = $("opt-chime-enable").checked;
     const loopEnabled = $("opt-loop-enable").checked;
-    const useRegion = $("opt-use-region").checked && waveformDurationSec > 0;
-    const regionStart = useRegion ? Number(waveformStartSec.toFixed(2)) : null;
+    const reg = targetItem?.region || {
+      useRegion: $("opt-use-region").checked,
+      startSec: waveformStartSec,
+      endSec: waveformEndSec,
+      durationSec: waveformDurationSec,
+    };
+    const useRegion = Boolean(reg.useRegion) && (reg.durationSec || 0) > 0;
+    const regionStart = useRegion ? Number((reg.startSec || 0).toFixed(2)) : null;
     const regionLen =
-      useRegion && waveformEndSec > waveformStartSec + 0.5
-        ? Number((waveformEndSec - waveformStartSec).toFixed(2))
+      useRegion && (reg.endSec || 0) > (reg.startSec || 0) + 0.5
+        ? Number(((reg.endSec || 0) - (reg.startSec || 0)).toFixed(2))
         : null;
     return {
       preset: selectedPresetId,
@@ -463,9 +503,22 @@
     };
   }
 
-  function addPathsToQueue(paths) {
-    if (!paths || !paths.length) return;
+  async function addPathsToQueue(rawPaths) {
+    if (!rawPaths || !rawPaths.length) return;
+    let paths = rawPaths;
+    try {
+      paths = await api.expandPaths(rawPaths);
+    } catch {}
+    if (!paths || !paths.length) {
+      setLcd("NO SUPPORTED MEDIA FOUND", "Dropped folder contained no supported audio/video files.", "standby");
+      return;
+    }
+    let skipped = 0;
     paths.forEach((p) => {
+      if (callerQueue.some((c) => c.path === p)) {
+        skipped += 1;
+        return;
+      }
       const name = p.split(/[\\/]/).pop() || p;
       callerQueue.push({
         id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
@@ -474,13 +527,18 @@
         status: "queued",
       });
     });
-    onQueueChanged();
+    onQueueChanged(skipped);
   }
 
   function addFilesToQueue(fileList) {
     const files = Array.from(fileList || []);
     if (!files.length) return;
+    let skipped = 0;
     files.forEach((f) => {
+      if (callerQueue.some((c) => c.file && c.name === f.name && c.file.size === f.size)) {
+        skipped += 1;
+        return;
+      }
       callerQueue.push({
         id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
         name: f.name,
@@ -488,37 +546,75 @@
         status: "queued",
       });
     });
-    onQueueChanged();
+    onQueueChanged(skipped);
   }
 
-  function onQueueChanged() {
+  function updateDestroyButtonLabel() {
+    const total = callerQueue.length;
+    const selectedOnly = $("opt-selected-only").checked && total > 1;
+    const btn = $("btn-destroy");
+    const top = btn.querySelector(".destroy-btn-top");
+    const sub = $("destroy-btn-sub");
+
+    if (isProcessing) {
+      btn.disabled = false;
+      btn.classList.add("cancel-mode");
+      top.textContent = cancelRequested ? "⏳ CANCELLING…" : "✕ CANCEL QUEUE";
+      sub.textContent = cancelRequested
+        ? "Finishing current stage before stopping"
+        : "Stop remaining callers in queue";
+      return;
+    }
+
+    btn.classList.remove("cancel-mode");
+    btn.disabled = total === 0;
+    top.textContent = selectedOnly ? "☎ DESTROY SELECTED" : "☎ DESTROY AUDIO";
+
+    if (total === 0) {
+      sub.textContent = "Drop a file to patch through";
+      return;
+    }
+    if (selectedOnly) {
+      const sel = callerQueue.find((c) => c.id === activeCallerId) || callerQueue[0];
+      sub.textContent = sel ? `Crush only: ${sel.name.slice(0, 26)}` : "Crush selected caller";
+      return;
+    }
+    const pending = callerQueue.filter((c) => c.status === "queued" || c.status === "error").length;
+    sub.textContent =
+      pending === 0
+        ? "Re-destroy queue with current settings"
+        : pending === 1
+        ? "1 caller ready to crush"
+        : `${pending} callers queued to crush`;
+  }
+
+  function onQueueChanged(skippedDupes = 0) {
     playReceiverClick();
     if (callerQueue.length > 0 && !callerQueue.some((c) => c.id === activeCallerId)) {
       activeCallerId = callerQueue[0].id;
     }
+    $("selected-only-wrap").classList.toggle("hidden", callerQueue.length <= 1);
+    if (callerQueue.length <= 1) $("opt-selected-only").checked = false;
+
     renderQueue();
-    const pending = callerQueue.filter((c) => c.status === "queued" || c.status === "error").length;
     const total = callerQueue.length;
-    $("btn-destroy").disabled = isProcessing || total === 0;
     $("btn-preview").disabled = isProcessing || total === 0;
+    updateDestroyButtonLabel();
+
     if (total === 0) {
       activeCallerId = null;
-      $("destroy-btn-sub").textContent = "Drop a file to patch through";
       $("waveform-section").classList.add("hidden");
       waveformDurationSec = 0;
       setLcd("LINE READY — AWAITING CALLER AUDIO", HOLD_QUIPS[0], "standby");
-    } else if (pending > 0) {
-      $("destroy-btn-sub").textContent =
-        pending === 1 ? `1 caller ready to crush` : `${pending} callers queued to crush`;
+    } else {
+      const selected = callerQueue.find((c) => c.id === activeCallerId) || callerQueue[0];
+      const dupeNote = skippedDupes > 0 ? ` (${skippedDupes} duplicate skipped)` : "";
       setLcd(
-        `INCOMING CALLER${total > 1 ? "S" : ""} (${total})`,
-        `"Press DESTROY AUDIO to route ${total === 1 ? callerQueue[0].name : `${total} files`} through the PBX."`,
+        `INCOMING CALLER${total > 1 ? "S" : ""} (${total})${dupeNote}`,
+        `"Selected: ${selected.name} — hit 5s PREVIEW or DESTROY AUDIO."`,
         "standby"
       );
-      const selected = callerQueue.find((c) => c.id === activeCallerId) || callerQueue[0];
       loadWaveformForCaller(selected);
-    } else {
-      $("destroy-btn-sub").textContent = "Re-destroy queue with current settings";
     }
   }
 
@@ -582,6 +678,7 @@
     activeCallerId = item.id;
     playReceiverClick();
     renderQueue();
+    updateDestroyButtonLabel();
     loadWaveformForCaller(item);
     if (item.status === "done" && item.result) {
       loadMonitorForCaller(item);
@@ -605,21 +702,50 @@
     onQueueChanged();
   }
 
+  function startWebStagePolling() {
+    if (isTauri) return;
+    stopWebStagePolling();
+    webStagePollInterval = setInterval(async () => {
+      if (!isProcessing) return;
+      try {
+        const r = await fetch("/api/stage");
+        if (!r.ok) return;
+        const p = await r.json();
+        if (p && p.code) {
+          setChainStageActive(p.code);
+          setLcd(
+            `STAGE ${p.stage_index}/${p.total_stages} · ${p.label.toUpperCase()}`,
+            undefined,
+            "hold"
+          );
+        }
+      } catch {}
+    }, 250);
+  }
+
+  function stopWebStagePolling() {
+    if (webStagePollInterval) clearInterval(webStagePollInterval);
+    webStagePollInterval = null;
+  }
+
   async function previewFirstCaller() {
     if (isProcessing || callerQueue.length === 0) return;
     const item = callerQueue.find((c) => c.id === activeCallerId) || callerQueue[0];
     if (!item) return;
 
     isProcessing = true;
+    cancelRequested = false;
     playReceiverClick();
     resetChainStrip();
-    $("btn-destroy").disabled = true;
     $("btn-preview").disabled = true;
+    updateDestroyButtonLabel();
     startHoldTimer();
+    startWebStagePolling();
     setLcd(`5s INSTANT PREVIEW — ${item.name}`, undefined, "hold");
 
+    const opts = gatherOptions(item);
     try {
-      const res = await api.destroyCaller(item, gatherOptions(), true);
+      const res = await api.destroyCaller(item, opts, true);
       markChainStagesDone(res.result.stage_codes || []);
       const previewItem = {
         ...item,
@@ -629,6 +755,7 @@
         jobId: res.jobId,
         originalUrl: res.originalUrl,
         destroyedUrl: res.destroyedUrl,
+        trimOffsetSec: opts.trim_start_sec || 0,
         isPreview: true,
       };
       item.previewResult = previewItem;
@@ -645,55 +772,72 @@
     } catch (err) {
       setLcd("PREVIEW FAILED", String(err?.message || err), "standby");
     } finally {
+      stopWebStagePolling();
       stopHoldTimer();
       isProcessing = false;
+      cancelRequested = false;
       renderQueue();
-      $("btn-destroy").disabled = callerQueue.length === 0;
       $("btn-preview").disabled = callerQueue.length === 0;
+      updateDestroyButtonLabel();
     }
   }
 
   async function processQueue() {
-    if (isProcessing || callerQueue.length === 0) return;
+    if (isProcessing) {
+      cancelRequested = true;
+      updateDestroyButtonLabel();
+      return;
+    }
+    if (callerQueue.length === 0) return;
+
     isProcessing = true;
+    cancelRequested = false;
     playReceiverClick();
     resetChainStrip();
-    $("btn-destroy").disabled = true;
     $("btn-preview").disabled = true;
+    updateDestroyButtonLabel();
     startHoldTimer();
+    startWebStagePolling();
 
-    // If all items were already done, re-run them with new settings
-    const hasPending = callerQueue.some((c) => c.status === "queued" || c.status === "error");
+    const selectedOnly = $("opt-selected-only").checked && callerQueue.length > 1;
+    let targets = selectedOnly
+      ? [callerQueue.find((c) => c.id === activeCallerId) || callerQueue[0]].filter(Boolean)
+      : callerQueue;
+
+    // If all target items were already done, re-run them with current settings
+    const hasPending = targets.some((c) => c.status === "queued" || c.status === "error");
     if (!hasPending) {
-      callerQueue.forEach((c) => {
+      targets.forEach((c) => {
         c.status = "queued";
         c.error = null;
       });
     }
 
-    const options = gatherOptions();
     let successCount = 0;
 
-    for (let i = 0; i < callerQueue.length; i++) {
-      const item = callerQueue[i];
-      if (item.status !== "queued" && item.status !== "error") continue;
+    for (let i = 0; i < targets.length; i++) {
+      if (cancelRequested) break;
+      const item = targets[i];
+      if (!selectedOnly && item.status !== "queued" && item.status !== "error") continue;
       item.status = "processing";
       item.error = null;
       renderQueue();
       setLcd(
-        `ON HOLD — CALLER #${47 + i} (${i + 1}/${callerQueue.length})`,
+        `ON HOLD — CALLER #${47 + i} (${i + 1}/${targets.length})`,
         undefined,
         "hold"
       );
 
+      const opts = gatherOptions(item);
       try {
         resetChainStrip();
-        const res = await api.destroyCaller(item, options);
+        const res = await api.destroyCaller(item, opts, false);
         item.status = "done";
         item.result = res.result;
         item.jobId = res.jobId;
         item.originalUrl = res.originalUrl;
         item.destroyedUrl = res.destroyedUrl;
+        item.trimOffsetSec = opts.trim_start_sec || 0;
         successCount += 1;
         markChainStagesDone(res.result.stage_codes || []);
         renderQueue();
@@ -705,14 +849,22 @@
       }
     }
 
+    const wasCancelled = cancelRequested;
+    stopWebStagePolling();
     stopHoldTimer();
     isProcessing = false;
+    cancelRequested = false;
     renderQueue();
-    $("btn-destroy").disabled = callerQueue.length === 0;
     $("btn-preview").disabled = callerQueue.length === 0;
-    $("destroy-btn-sub").textContent = "Re-destroy queue with current settings";
+    updateDestroyButtonLabel();
 
-    if (successCount > 0) {
+    if (wasCancelled) {
+      setLcd(
+        `QUEUE CANCELLED — ${successCount} COMPLETED`,
+        `"Remaining callers were left waiting on the line."`,
+        "standby"
+      );
+    } else if (successCount > 0) {
       playHoldChime();
       setLcd(
         `DESTRUCTION COMPLETE — ${successCount} FILE${successCount > 1 ? "S" : ""} CRUSHED`,
@@ -850,13 +1002,26 @@
       decodeCtx.close().catch(() => {});
 
       waveformDurationSec = audioBuf.duration || 0;
-      waveformStartSec = 0;
-      waveformEndSec = waveformDurationSec;
+      if (!item.region) {
+        item.region = {
+          useRegion: false,
+          startSec: 0,
+          endSec: waveformDurationSec,
+          durationSec: waveformDurationSec,
+        };
+      } else {
+        item.region.durationSec = waveformDurationSec;
+        item.region.startSec = Math.min(item.region.startSec, Math.max(0, waveformDurationSec - 0.5));
+        item.region.endSec = Math.min(item.region.endSec || waveformDurationSec, waveformDurationSec);
+      }
+      waveformStartSec = item.region.startSec;
+      waveformEndSec = item.region.endSec;
 
       $("wf-start").max = String(waveformDurationSec.toFixed(1));
       $("wf-end").max = String(waveformDurationSec.toFixed(1));
-      $("wf-start").value = "0";
-      $("wf-end").value = String(waveformDurationSec.toFixed(1));
+      $("wf-start").value = String(waveformStartSec.toFixed(1));
+      $("wf-end").value = String(waveformEndSec.toFixed(1));
+      $("opt-use-region").checked = Boolean(item.region.useRegion);
       const shortName = item.name.length > 26 ? `${item.name.slice(0, 25)}…` : item.name;
       $("waveform-title").textContent = `WAVEFORM // ${shortName}`;
       updateWaveformSelectionUi();
@@ -1046,6 +1211,7 @@
   function loadMonitorForCaller(item) {
     activeCallerId = item.id;
     lastReceiptItem = item;
+    monitorTrimOffsetSec = Number(item.trimOffsetSec || 0);
     renderQueue();
     stopPlayback();
 
@@ -1056,7 +1222,7 @@
 
     audioA.src = item.originalUrl;
     audioB.src = item.destroyedUrl;
-    audioA.currentTime = 0;
+    audioA.currentTime = monitorTrimOffsetSec;
     audioB.currentTime = 0;
     setAbChannel("b", false);
 
@@ -1097,6 +1263,7 @@
   }
 
   function setAbChannel(ch, keepPlaying = true) {
+    const prevCh = activeChannel;
     const prev = currentAudio();
     const wasPlaying = !prev.paused;
     const t = prev.currentTime || 0;
@@ -1107,11 +1274,18 @@
     $("btn-ab-b").classList.toggle("active", ch === "b");
 
     const next = currentAudio();
+    // Map timestamps cleanly across trimOffsetSec so A and B stay phrase-synced
+    let targetTime = t;
+    if (prevCh === "b" && ch === "a") {
+      targetTime = t + monitorTrimOffsetSec;
+    } else if (prevCh === "a" && ch === "b") {
+      targetTime = Math.max(0, t - monitorTrimOffsetSec);
+    }
     try {
-      if (Number.isFinite(next.duration) && t < next.duration) {
-        next.currentTime = t;
+      if (Number.isFinite(next.duration) && targetTime < next.duration) {
+        next.currentTime = targetTime;
       } else {
-        next.currentTime = 0;
+        next.currentTime = ch === "a" ? monitorTrimOffsetSec : 0;
       }
     } catch {}
 
@@ -1250,16 +1424,24 @@
     $("adv-crush").addEventListener("input", (e) => {
       $("val-crush").textContent = `${e.target.value} bits`;
     });
-    $("adv-format").addEventListener("change", updateLcdPresetInfo);
+    $("adv-format").addEventListener("change", () => {
+      updateLcdPresetInfo();
+      syncControlStates();
+    });
     $("adv-bitrate").addEventListener("change", updateLcdPresetInfo);
+    $("opt-bitrate-only").addEventListener("change", syncControlStates);
+    $("opt-keep-video").addEventListener("change", syncControlStates);
+    $("opt-loop-enable").addEventListener("change", syncControlStates);
+    $("opt-selected-only").addEventListener("change", updateDestroyButtonLabel);
 
     $("btn-reset-rack").addEventListener("click", () => {
       const p = presets.find((x) => x.id === selectedPresetId);
       if (p) applyPresetToRack(p);
       updateLcdPresetInfo();
+      syncControlStates();
     });
 
-    // Browse & Drop Zone
+    // Browse & Drop Zone (mouse + keyboard Enter/Space)
     const dropZone = $("drop-zone");
     const openPicker = async () => {
       if (isTauri) {
@@ -1270,6 +1452,18 @@
       }
     };
     dropZone.addEventListener("click", openPicker);
+    dropZone.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        openPicker();
+      }
+    });
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") {
+        $("settings-modal").classList.add("hidden");
+        $("receipt-modal").classList.add("hidden");
+      }
+    });
     $("btn-browse").addEventListener("click", openPicker);
     $("file-input").addEventListener("change", (e) => {
       addFilesToQueue(e.target.files);
@@ -1393,19 +1587,33 @@
     });
     $("btn-banner-settings").addEventListener("click", () => $("btn-settings").click());
 
-    // Waveform Trim / Loop sliders
+    // Waveform Trim / Loop sliders (persisted per-caller)
+    const saveActiveRegion = () => {
+      const active = callerQueue.find((c) => c.id === activeCallerId);
+      if (active) {
+        active.region = {
+          useRegion: $("opt-use-region").checked,
+          startSec: waveformStartSec,
+          endSec: waveformEndSec,
+          durationSec: waveformDurationSec,
+        };
+      }
+    };
     $("wf-start").addEventListener("input", (e) => {
       waveformStartSec = Math.min(Number(e.target.value), Math.max(0, waveformEndSec - 0.5));
       e.target.value = String(waveformStartSec);
       $("opt-use-region").checked = true;
       updateWaveformSelectionUi();
+      saveActiveRegion();
     });
     $("wf-end").addEventListener("input", (e) => {
       waveformEndSec = Math.max(Number(e.target.value), waveformStartSec + 0.5);
       e.target.value = String(waveformEndSec);
       $("opt-use-region").checked = true;
       updateWaveformSelectionUi();
+      saveActiveRegion();
     });
+    $("opt-use-region").addEventListener("change", saveActiveRegion);
 
     // Receipt Modal actions
     $("btn-receipt").addEventListener("click", () => {
@@ -1472,12 +1680,12 @@
     bindAudioEvents(audioB);
 
     $("btn-save-as").addEventListener("click", () => {
-      const item = callerQueue.find((c) => c.id === activeCallerId);
-      if (item && item.status === "done") api.saveAs(item);
+      const item = lastReceiptItem || callerQueue.find((c) => c.id === activeCallerId);
+      if (item && item.result) api.saveAs(item);
     });
     $("btn-reveal").addEventListener("click", () => {
-      const item = callerQueue.find((c) => c.id === activeCallerId);
-      if (item && item.status === "done") api.revealInFolder(item);
+      const item = lastReceiptItem || callerQueue.find((c) => c.id === activeCallerId);
+      if (item && item.result) api.revealInFolder(item);
     });
   }
 
@@ -1485,6 +1693,7 @@
     syncMuteUi();
     updateRackVisibility();
     renderSignalBars();
+    syncControlStates();
     wireEvents();
     startLcdVizLoop();
 

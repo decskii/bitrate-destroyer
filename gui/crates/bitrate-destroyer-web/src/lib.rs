@@ -6,8 +6,8 @@ use axum::response::{Html, IntoResponse, Json, Response};
 use axum::routing::{get, post};
 use axum::Router;
 use bitrate_destroyer_core::{
-    all_presets, check_ffmpeg_health, destroy_audio_file, find_binary, probe_audio,
-    resolve_output_path, DestroyOptions, DestroyResult,
+    all_presets, check_ffmpeg_health, destroy_audio_file_with_progress, find_binary, probe_audio,
+    resolve_output_path, DestroyOptions, DestroyResult, StageProgress,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -31,6 +31,7 @@ struct AppState {
     session_dir: TempDir,
     jobs: RwLock<HashMap<String, JobRecord>>,
     next_id: AtomicU64,
+    current_stage: RwLock<Option<StageProgress>>,
 }
 
 #[derive(Deserialize)]
@@ -100,6 +101,11 @@ async fn js_handler() -> impl IntoResponse {
         [(header::CONTENT_TYPE, "application/javascript; charset=utf-8")],
         APP_JS,
     )
+}
+
+async fn stage_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let stage = state.current_stage.read().ok().and_then(|g| g.clone());
+    Json(stage)
 }
 
 async fn presets_handler() -> impl IntoResponse {
@@ -251,6 +257,7 @@ async fn handle_process(
     let in_clone = input_path.clone();
     let out_dir = job_dir.join("out");
     let opts_clone = options.clone();
+    let state_for_progress = Arc::clone(&state);
 
     let res = tokio::task::spawn_blocking(move || {
         let has_video = if opts_clone.preserve_video {
@@ -269,7 +276,19 @@ async fn handle_process(
             .and_then(|s| s.to_str())
             .unwrap_or("destroyed.mp3")
             .to_string();
-        let result = destroy_audio_file(&in_clone, &output_path, &opts_clone)?;
+        let result = destroy_audio_file_with_progress(
+            &in_clone,
+            &output_path,
+            &opts_clone,
+            |progress| {
+                if let Ok(mut g) = state_for_progress.current_stage.write() {
+                    *g = Some(progress);
+                }
+            },
+        )?;
+        if let Ok(mut g) = state_for_progress.current_stage.write() {
+            *g = None;
+        }
         Ok::<_, bitrate_destroyer_core::DestroyerError>((output_path, download_name, result))
     })
     .await;
@@ -371,6 +390,7 @@ pub fn build_router() -> std::io::Result<Router> {
         session_dir: TempDir::new()?,
         jobs: RwLock::new(HashMap::new()),
         next_id: AtomicU64::new(0),
+        current_stage: RwLock::new(None),
     });
 
     Ok(Router::new()
@@ -379,6 +399,7 @@ pub fn build_router() -> std::io::Result<Router> {
         .route("/app.js", get(js_handler))
         .route("/api/presets", get(presets_handler))
         .route("/api/health", get(health_handler))
+        .route("/api/stage", get(stage_handler))
         .route("/api/destroy", post(destroy_handler))
         .route("/api/preview", post(preview_handler))
         .route("/api/audio/{job_id}/{kind}", get(audio_handler))
