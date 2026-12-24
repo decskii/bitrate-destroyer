@@ -6,8 +6,11 @@ use bitrate_destroyer_core::{
     FfmpegHealth,
 };
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use tauri::http::{header, Response, StatusCode};
 use tauri::{AppHandle, Emitter};
+
+static PREVIEW_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[tauri::command]
 fn get_presets() -> Vec<DegradationPreset> {
@@ -177,7 +180,8 @@ async fn preview_file(
         let fmt = options.resolved_format().map_err(|e| e.to_string())?;
         let preview_dir = std::env::temp_dir().join("holdline2006_previews");
         let _ = std::fs::create_dir_all(&preview_dir);
-        let out_path = preview_dir.join(format!("preview_{}.{fmt}", preset.id));
+        let seq = PREVIEW_COUNTER.fetch_add(1, Ordering::Relaxed) + 1;
+        let out_path = preview_dir.join(format!("preview_{seq}_{}.{fmt}", preset.id));
         destroy_audio_file_with_progress(&in_path, &out_path, &options, |progress| {
             let _ = app.emit("destroy-stage", &progress);
         })
@@ -300,12 +304,52 @@ pub fn run() {
             };
 
             match std::fs::read(&path) {
-                Ok(bytes) => Response::builder()
-                    .status(StatusCode::OK)
-                    .header(header::CONTENT_TYPE, guess_mime(&path))
-                    .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-                    .body(bytes)
-                    .unwrap(),
+                Ok(bytes) => {
+                    let total = bytes.len();
+                    let mime = guess_mime(&path);
+                    if let Some(range_hdr) =
+                        req.headers().get(header::RANGE).and_then(|v| v.to_str().ok())
+                    {
+                        if let Some(spec) = range_hdr.strip_prefix("bytes=") {
+                            let first_range = spec.split(',').next().unwrap_or("");
+                            let mut parts = first_range.splitn(2, '-');
+                            let start_str = parts.next().unwrap_or("").trim();
+                            let end_str = parts.next().unwrap_or("").trim();
+                            let start = start_str.parse::<usize>().unwrap_or(0);
+                            let end = if end_str.is_empty() {
+                                total.saturating_sub(1)
+                            } else {
+                                end_str
+                                    .parse::<usize>()
+                                    .unwrap_or(total.saturating_sub(1))
+                                    .min(total.saturating_sub(1))
+                            };
+                            if start <= end && start < total {
+                                let slice = bytes[start..=end].to_vec();
+                                return Response::builder()
+                                    .status(StatusCode::PARTIAL_CONTENT)
+                                    .header(header::CONTENT_TYPE, mime)
+                                    .header(header::ACCEPT_RANGES, "bytes")
+                                    .header(
+                                        header::CONTENT_RANGE,
+                                        format!("bytes {start}-{end}/{total}"),
+                                    )
+                                    .header(header::CONTENT_LENGTH, slice.len().to_string())
+                                    .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                                    .body(slice)
+                                    .unwrap();
+                            }
+                        }
+                    }
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, mime)
+                        .header(header::ACCEPT_RANGES, "bytes")
+                        .header(header::CONTENT_LENGTH, total.to_string())
+                        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                        .body(bytes)
+                        .unwrap()
+                }
                 Err(_) => Response::builder()
                     .status(StatusCode::NOT_FOUND)
                     .body(Vec::new())

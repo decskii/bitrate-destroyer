@@ -66,6 +66,7 @@
   let quipInterval = null;
   let activeChannel = "b"; // "a" = original, "b" = destroyed
   let monitorTrimOffsetSec = 0;
+  let monitorWindowSec = 0; // >0 when previewing/trimmed so A & B share the same seek scale
   let waveformDurationSec = 0;
   let waveformStartSec = 0;
   let waveformEndSec = 0;
@@ -1212,6 +1213,10 @@
     activeCallerId = item.id;
     lastReceiptItem = item;
     monitorTrimOffsetSec = Number(item.trimOffsetSec || 0);
+    monitorWindowSec =
+      item.isPreview || monitorTrimOffsetSec > 0
+        ? Number(item.result?.out_stats?.duration_sec || 0)
+        : 0;
     renderQueue();
     stopPlayback();
 
@@ -1297,9 +1302,23 @@
   function bindAudioEvents(el) {
     el.addEventListener("timeupdate", () => {
       if (el !== currentAudio()) return;
-      const dur = el.duration || 0;
-      $("seek-bar").value = dur > 0 ? (el.currentTime / dur) * 100 : 0;
-      $("time-readout").textContent = `${formatTime(el.currentTime)} / ${formatTime(dur)}`;
+      if (activeChannel === "a" && monitorWindowSec > 0) {
+        const rel = Math.max(0, el.currentTime - monitorTrimOffsetSec);
+        if (rel >= monitorWindowSec) {
+          el.pause();
+          el.currentTime = monitorTrimOffsetSec;
+          $("btn-play").textContent = "▶ PLAY";
+          $("seek-bar").value = 0;
+          $("time-readout").textContent = `0:00 / ${formatTime(monitorWindowSec)}`;
+          return;
+        }
+        $("seek-bar").value = (rel / monitorWindowSec) * 100;
+        $("time-readout").textContent = `${formatTime(rel)} / ${formatTime(monitorWindowSec)}`;
+      } else {
+        const dur = el.duration || 0;
+        $("seek-bar").value = dur > 0 ? (el.currentTime / dur) * 100 : 0;
+        $("time-readout").textContent = `${formatTime(el.currentTime)} / ${formatTime(dur)}`;
+      }
     });
     el.addEventListener("ended", () => {
       if (el === currentAudio()) $("btn-play").textContent = "▶ PLAY";
@@ -1694,8 +1713,11 @@
     });
     $("seek-bar").addEventListener("input", (e) => {
       const el = currentAudio();
-      if (Number.isFinite(el.duration) && el.duration > 0) {
-        el.currentTime = (Number(e.target.value) / 100) * el.duration;
+      const pct = Number(e.target.value) / 100;
+      if (activeChannel === "a" && monitorWindowSec > 0) {
+        el.currentTime = monitorTrimOffsetSec + pct * monitorWindowSec;
+      } else if (Number.isFinite(el.duration) && el.duration > 0) {
+        el.currentTime = pct * el.duration;
       }
     });
     bindAudioEvents(audioA);
