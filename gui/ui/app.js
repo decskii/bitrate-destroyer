@@ -549,7 +549,7 @@
 
   function updateDestroyButtonLabel() {
     const total = callerQueue.length;
-    const selectedOnly = $("opt-selected-only").checked && total > 1;
+    const destroyAll = $("opt-destroy-all").checked || total <= 1;
     const btn = $("btn-destroy");
     const top = btn.querySelector(".destroy-btn-top");
     const sub = $("destroy-btn-sub");
@@ -566,17 +566,19 @@
 
     btn.classList.remove("cancel-mode");
     btn.disabled = total === 0;
-    top.textContent = selectedOnly ? "☎ DESTROY SELECTED" : "☎ DESTROY AUDIO";
 
     if (total === 0) {
+      top.textContent = "☎ DESTROY AUDIO";
       sub.textContent = "Drop a file to patch through";
       return;
     }
-    if (selectedOnly) {
+    if (!destroyAll) {
+      top.textContent = "☎ DESTROY SELECTED";
       const sel = callerQueue.find((c) => c.id === activeCallerId) || callerQueue[0];
       sub.textContent = sel ? `Crush only: ${sel.name.slice(0, 26)}` : "Crush selected caller";
       return;
     }
+    top.textContent = total > 1 ? "☎ DESTROY ALL" : "☎ DESTROY AUDIO";
     const pending = callerQueue.filter((c) => c.status === "queued" || c.status === "error").length;
     sub.textContent =
       pending === 0
@@ -591,8 +593,8 @@
     if (callerQueue.length > 0 && !callerQueue.some((c) => c.id === activeCallerId)) {
       activeCallerId = callerQueue[0].id;
     }
-    $("selected-only-wrap").classList.toggle("hidden", callerQueue.length <= 1);
-    if (callerQueue.length <= 1) $("opt-selected-only").checked = false;
+    $("destroy-all-wrap").classList.toggle("hidden", callerQueue.length <= 1);
+    if (callerQueue.length <= 1) $("opt-destroy-all").checked = false;
 
     renderQueue();
     const total = callerQueue.length;
@@ -797,7 +799,7 @@
     startHoldTimer();
     startWebStagePolling();
 
-    const selectedOnly = $("opt-selected-only").checked && callerQueue.length > 1;
+    const selectedOnly = !$("opt-destroy-all").checked && callerQueue.length > 1;
     let targets = selectedOnly
       ? [callerQueue.find((c) => c.id === activeCallerId) || callerQueue[0]].filter(Boolean)
       : callerQueue;
@@ -1430,7 +1432,7 @@
     $("opt-bitrate-only").addEventListener("change", syncControlStates);
     $("opt-keep-video").addEventListener("change", syncControlStates);
     $("opt-loop-enable").addEventListener("change", syncControlStates);
-    $("opt-selected-only").addEventListener("change", updateDestroyButtonLabel);
+    $("opt-destroy-all").addEventListener("change", updateDestroyButtonLabel);
 
     $("btn-reset-rack").addEventListener("click", () => {
       const p = presets.find((x) => x.id === selectedPresetId);
