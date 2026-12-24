@@ -555,8 +555,16 @@
           <div class="queue-name" title="${item.name}">${item.name}</div>
           <div class="queue-meta">${meta}</div>
         </div>
-        <span class="queue-badge ${item.status}">${badgeText}</span>
+        <div class="queue-right">
+          <span class="queue-badge ${item.status}">${badgeText}</span>
+          <button type="button" class="queue-remove-btn" title="Remove caller from queue" aria-label="Remove ${item.name}" ${isProcessing ? "disabled" : ""}>&times;</button>
+        </div>
       `;
+      li.querySelector(".queue-remove-btn").addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (isProcessing) return;
+        removeCallerFromQueue(item.id);
+      });
       li.addEventListener("click", () => {
         if (item.status === "done") {
           loadMonitorForCaller(item);
@@ -564,6 +572,21 @@
       });
       list.appendChild(li);
     });
+  }
+
+  function removeCallerFromQueue(id) {
+    callerQueue = callerQueue.filter((c) => c.id !== id);
+    if (activeCallerId === id) {
+      activeCallerId = null;
+      stopPlayback();
+      const nextDone = callerQueue.find((c) => c.status === "done");
+      if (nextDone) {
+        loadMonitorForCaller(nextDone);
+      } else {
+        $("monitor-section").classList.add("hidden");
+      }
+    }
+    onQueueChanged();
   }
 
   async function previewFirstCaller() {
@@ -607,6 +630,7 @@
     } finally {
       stopHoldTimer();
       isProcessing = false;
+      renderQueue();
       $("btn-destroy").disabled = callerQueue.length === 0;
       $("btn-preview").disabled = callerQueue.length === 0;
     }
@@ -666,6 +690,7 @@
 
     stopHoldTimer();
     isProcessing = false;
+    renderQueue();
     $("btn-destroy").disabled = callerQueue.length === 0;
     $("btn-preview").disabled = callerQueue.length === 0;
     $("destroy-btn-sub").textContent = "Re-destroy queue with current settings";

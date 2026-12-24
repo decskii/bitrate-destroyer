@@ -555,6 +555,40 @@ body {
 .queue-badge.done { background: #2c9b46; color: #fff; }
 .queue-badge.error { background: var(--accent-red); color: #fff; }
 
+.queue-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.queue-remove-btn {
+  width: 22px;
+  height: 22px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1.5px solid #7d7668;
+  border-radius: 4px;
+  background: #dcd5c5;
+  color: #4a241e;
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 900;
+  line-height: 1;
+  cursor: pointer;
+  padding: 0;
+}
+.queue-remove-btn:hover:not(:disabled) {
+  background: var(--accent-red);
+  border-color: var(--accent-red-dark);
+  color: #fff;
+}
+.queue-remove-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
 /* Visual Waveform Trim / Loop Selector */
 .waveform-section {
   margin-top: 12px;
