@@ -1,7 +1,15 @@
-//! Local HTTP server serving the embedded HOLD-LINE 2006 web UI on 127.0.0.1.
+//! Hardened local HTTP server serving the embedded HOLD-LINE 2006 web UI on 127.0.0.1.
+//!
+//! Security controls:
+//! - Strict loopback binding (127.0.0.1) + Host header validation (blocks DNS rebinding)
+//! - Origin & Sec-Fetch-Site validation on POST (blocks cross-origin CSRF from other tabs)
+//! - OWASP security response headers (CSP, nosniff, X-Frame-Options, CORP, Referrer-Policy)
+//! - Strips HTTP-supplied binary/file path overrides (no remote binary execution or local file read)
+//! - Bounded temp job retention (evicts oldest jobs beyond MAX_SESSION_JOBS)
 
-use axum::extract::{DefaultBodyLimit, Multipart, Path as AxumPath, Query, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::extract::{DefaultBodyLimit, Multipart, Path as AxumPath, Request, State};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Json, Response};
 use axum::routing::{get, post};
 use axum::Router;
@@ -9,8 +17,8 @@ use bitrate_destroyer_core::{
     all_presets, check_ffmpeg_health, destroy_audio_file_with_progress, find_binary, probe_audio,
     resolve_output_path, DestroyOptions, DestroyResult, StageProgress,
 };
-use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use serde::Serialize;
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -20,8 +28,12 @@ use tempfile::TempDir;
 const INDEX_HTML: &str = include_str!("../../../ui/index.html");
 const STYLE_CSS: &str = include_str!("../../../ui/style.css");
 const APP_JS: &str = include_str!("../../../ui/app.js");
+const MAX_SESSION_JOBS: usize = 25;
+
+const WEB_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; media-src 'self' blob:; img-src 'self' data: blob:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 
 struct JobRecord {
+    job_dir: PathBuf,
     input_path: PathBuf,
     output_path: PathBuf,
     download_name: String,
@@ -30,20 +42,104 @@ struct JobRecord {
 struct AppState {
     session_dir: TempDir,
     jobs: RwLock<HashMap<String, JobRecord>>,
+    job_order: RwLock<VecDeque<String>>,
     next_id: AtomicU64,
     current_stage: RwLock<Option<StageProgress>>,
-}
-
-#[derive(Deserialize)]
-struct HealthQuery {
-    ffmpeg_path: Option<String>,
-    ffprobe_path: Option<String>,
 }
 
 #[derive(Serialize)]
 struct WebDestroyResponse {
     job_id: String,
     result: DestroyResult,
+}
+
+pub fn is_allowed_host(host: &str) -> bool {
+    let bare = host.split(':').next().unwrap_or("").trim().to_ascii_lowercase();
+    matches!(bare.as_str(), "127.0.0.1" | "localhost" | "[::1]")
+}
+
+pub fn is_allowed_origin(origin: &str) -> bool {
+    let lower = origin.trim().to_ascii_lowercase();
+    let Some(rest) = lower.strip_prefix("http://") else {
+        return false;
+    };
+    is_allowed_host(rest)
+}
+
+async fn security_middleware(req: Request, next: Next) -> Response {
+    let path = req.uri().path().to_string();
+
+    // 1. DNS rebinding protection: Host must be localhost / 127.0.0.1
+    if let Some(host) = req.headers().get(header::HOST).and_then(|v| v.to_str().ok()) {
+        if !is_allowed_host(host) {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({ "error": "Forbidden Host header." })),
+            )
+                .into_response();
+        }
+    }
+
+    // 2. CSRF protection on state-changing requests (POST)
+    if req.method() == Method::POST {
+        if let Some(origin) = req
+            .headers()
+            .get(header::ORIGIN)
+            .and_then(|v| v.to_str().ok())
+        {
+            if !is_allowed_origin(origin) {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({ "error": "Cross-origin POST rejected." })),
+                )
+                    .into_response();
+            }
+        }
+        if let Some(sfs) = req
+            .headers()
+            .get("sec-fetch-site")
+            .and_then(|v| v.to_str().ok())
+        {
+            if !matches!(sfs, "same-origin" | "none") {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({ "error": "Cross-site request rejected." })),
+                )
+                    .into_response();
+            }
+        }
+    }
+
+    let mut resp = next.run(req).await;
+    let headers = resp.headers_mut();
+
+    // 3. OWASP / Cloudflare-grade security response headers
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(WEB_CSP),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(
+        "cross-origin-resource-policy",
+        HeaderValue::from_static("same-origin"),
+    );
+    headers.insert(
+        "permissions-policy",
+        HeaderValue::from_static("camera=(), microphone=(), geolocation=()"),
+    );
+    if path.starts_with("/api/") {
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+
+    resp
 }
 
 fn sanitize_filename(name: &str) -> String {
@@ -112,25 +208,44 @@ async fn presets_handler() -> impl IntoResponse {
     Json(all_presets())
 }
 
-async fn health_handler(Query(q): Query<HealthQuery>) -> impl IntoResponse {
-    let h = tokio::task::spawn_blocking(move || {
-        check_ffmpeg_health(q.ffmpeg_path.as_deref(), q.ffprobe_path.as_deref())
-    })
-    .await
-    .unwrap_or_else(|e| bitrate_destroyer_core::FfmpegHealth {
-        ffmpeg_found: false,
-        ffprobe_found: false,
-        ffmpeg_path: None,
-        ffprobe_path: None,
-        ffmpeg_version: None,
-        has_mp3: false,
-        has_alaw: false,
-        has_g726: false,
-        has_gsm: false,
-        has_amrnb: false,
-        error: Some(e.to_string()),
-    });
+async fn health_handler() -> impl IntoResponse {
+    // Web mode never accepts arbitrary binary paths over HTTP; always uses system PATH.
+    let h = tokio::task::spawn_blocking(move || check_ffmpeg_health(None, None))
+        .await
+        .unwrap_or_else(|e| bitrate_destroyer_core::FfmpegHealth {
+            ffmpeg_found: false,
+            ffprobe_found: false,
+            ffmpeg_path: None,
+            ffprobe_path: None,
+            ffmpeg_version: None,
+            has_mp3: false,
+            has_alaw: false,
+            has_g726: false,
+            has_gsm: false,
+            has_amrnb: false,
+            error: Some(e.to_string()),
+        });
     Json(h)
+}
+
+fn evict_old_jobs(state: &AppState) {
+    let mut to_remove = Vec::new();
+    if let Ok(mut order) = state.job_order.write() {
+        while order.len() > MAX_SESSION_JOBS {
+            if let Some(old_id) = order.pop_front() {
+                to_remove.push(old_id);
+            }
+        }
+    }
+    if !to_remove.is_empty() {
+        if let Ok(mut jobs) = state.jobs.write() {
+            for id in to_remove {
+                if let Some(rec) = jobs.remove(&id) {
+                    let _ = std::fs::remove_dir_all(&rec.job_dir);
+                }
+            }
+        }
+    }
 }
 
 async fn handle_process(
@@ -191,6 +306,11 @@ async fn handle_process(
             }
         }
     }
+
+    // Hardening: never trust local binary or file paths supplied in HTTP JSON
+    options.ffmpeg_path = None;
+    options.ffprobe_path = None;
+    options.interruption_path = None;
 
     let Some(bytes) = file_bytes else {
         return (
@@ -261,7 +381,7 @@ async fn handle_process(
 
     let res = tokio::task::spawn_blocking(move || {
         let has_video = if opts_clone.preserve_video {
-            find_binary("ffprobe", opts_clone.ffprobe_path.as_deref())
+            find_binary("ffprobe", None)
                 .ok()
                 .and_then(|fp| probe_audio(&fp, &in_clone).ok())
                 .map(|s| s.has_video)
@@ -299,12 +419,17 @@ async fn handle_process(
                 guard.insert(
                     job_id.clone(),
                     JobRecord {
+                        job_dir,
                         input_path,
                         output_path,
                         download_name,
                     },
                 );
             }
+            if let Ok(mut order) = state.job_order.write() {
+                order.push_back(job_id.clone());
+            }
+            evict_old_jobs(&state);
             (StatusCode::OK, Json(WebDestroyResponse { job_id, result })).into_response()
         }
         Ok(Err(e)) => (
@@ -389,6 +514,7 @@ pub fn build_router() -> std::io::Result<Router> {
     let state = Arc::new(AppState {
         session_dir: TempDir::new()?,
         jobs: RwLock::new(HashMap::new()),
+        job_order: RwLock::new(VecDeque::new()),
         next_id: AtomicU64::new(0),
         current_stage: RwLock::new(None),
     });
@@ -405,6 +531,7 @@ pub fn build_router() -> std::io::Result<Router> {
         .route("/api/audio/{job_id}/{kind}", get(audio_handler))
         .route("/api/download/{job_id}", get(download_handler))
         .layer(DefaultBodyLimit::max(512 * 1024 * 1024))
+        .layer(middleware::from_fn(security_middleware))
         .with_state(state))
 }
 
@@ -422,4 +549,27 @@ pub async fn serve(port: u16, open_browser: bool) -> std::io::Result<()> {
     }
 
     axum::serve(listener, app).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_host_validation_blocks_dns_rebinding() {
+        assert!(is_allowed_host("127.0.0.1:4747"));
+        assert!(is_allowed_host("localhost:4747"));
+        assert!(is_allowed_host("127.0.0.1"));
+        assert!(!is_allowed_host("evil.example.com"));
+        assert!(!is_allowed_host("127.0.0.1.evil.com:4747"));
+    }
+
+    #[test]
+    fn test_origin_validation_blocks_cross_site_csrf() {
+        assert!(is_allowed_origin("http://127.0.0.1:4747"));
+        assert!(is_allowed_origin("http://localhost:4747"));
+        assert!(!is_allowed_origin("https://evil.example.com"));
+        assert!(!is_allowed_origin("http://evil.com"));
+        assert!(!is_allowed_origin("null"));
+    }
 }

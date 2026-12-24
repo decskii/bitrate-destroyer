@@ -370,18 +370,26 @@
 
   function renderPresets() {
     const grid = $("preset-grid");
-    grid.innerHTML = "";
+    grid.textContent = "";
     presets.forEach((p, idx) => {
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = `preset-key${p.id === selectedPresetId ? " active" : ""}`;
-      btn.innerHTML = `
-        <div class="preset-key-top">
-          <span>[${idx + 1}] ${p.label.toUpperCase()}</span>
-          <span class="preset-key-rate">${p.mp3_bitrate}</span>
-        </div>
-        <div class="preset-key-tag">${p.tagline}</div>
-      `;
+
+      const top = document.createElement("div");
+      top.className = "preset-key-top";
+      const titleSpan = document.createElement("span");
+      titleSpan.textContent = `[${idx + 1}] ${p.label.toUpperCase()}`;
+      const rateSpan = document.createElement("span");
+      rateSpan.className = "preset-key-rate";
+      rateSpan.textContent = p.mp3_bitrate;
+      top.append(titleSpan, rateSpan);
+
+      const tag = document.createElement("div");
+      tag.className = "preset-key-tag";
+      tag.textContent = p.tagline;
+
+      btn.append(top, tag);
       btn.addEventListener("click", () => {
         playDtmf(idx);
         selectedPresetId = p.id;
@@ -652,21 +660,39 @@
           ? `${formatBytes(item.result.in_stats.size_bytes)} → ${formatBytes(item.result.out_stats.size_bytes)}`
           : `Caller #${47 + idx}`;
 
-      li.innerHTML = `
-        <div>
-          <div class="queue-name" title="${item.name}">${item.name}</div>
-          <div class="queue-meta">${meta}</div>
-        </div>
-        <div class="queue-right">
-          <span class="queue-badge ${item.status}">${badgeText}</span>
-          <button type="button" class="queue-remove-btn" title="Remove caller from queue" aria-label="Remove ${item.name}" ${isProcessing ? "disabled" : ""}>&times;</button>
-        </div>
-      `;
-      li.querySelector(".queue-remove-btn").addEventListener("click", (e) => {
+      const left = document.createElement("div");
+      const nameDiv = document.createElement("div");
+      nameDiv.className = "queue-name";
+      nameDiv.title = item.name;
+      nameDiv.textContent = item.name;
+
+      const metaDiv = document.createElement("div");
+      metaDiv.className = "queue-meta";
+      metaDiv.textContent = meta;
+      left.append(nameDiv, metaDiv);
+
+      const right = document.createElement("div");
+      right.className = "queue-right";
+
+      const badge = document.createElement("span");
+      badge.className = `queue-badge ${item.status}`;
+      badge.textContent = badgeText;
+
+      const removeBtn = document.createElement("button");
+      removeBtn.type = "button";
+      removeBtn.className = "queue-remove-btn";
+      removeBtn.title = "Remove caller from queue";
+      removeBtn.setAttribute("aria-label", `Remove ${item.name}`);
+      removeBtn.disabled = isProcessing;
+      removeBtn.textContent = "×";
+      removeBtn.addEventListener("click", (e) => {
         e.stopPropagation();
         if (isProcessing) return;
         removeCallerFromQueue(item.id);
       });
+
+      right.append(badge, removeBtn);
+      li.append(left, right);
       li.addEventListener("click", () => {
         selectCaller(item);
       });
@@ -1239,24 +1265,26 @@
         ? ((1 - r.out_stats.size_bytes / r.in_stats.size_bytes) * 100).toFixed(1)
         : "0.0";
 
-    $("telemetry-grid").innerHTML = `
-      <div class="stat-card">
-        <div class="stat-label">SIZE CRUSH</div>
-        <div class="stat-value">${formatBytes(r.in_stats.size_bytes)} &rarr; ${formatBytes(r.out_stats.size_bytes)}</div>
-      </div>
-      <div class="stat-card">
-        <div class="stat-label">BITRATE</div>
-        <div class="stat-value">${inKb}k &rarr; ${outKb} kbps</div>
-      </div>
-      <div class="stat-card">
-        <div class="stat-label">DIGNITY REMOVED</div>
-        <div class="stat-value good">${savedPct}% smaller</div>
-      </div>
-      <div class="stat-card">
-        <div class="stat-label">CODEC / HOPS</div>
-        <div class="stat-value">${r.out_stats.codec_name.toUpperCase()} (${r.stages_run} stages)</div>
-      </div>
-    `;
+    const grid = $("telemetry-grid");
+    grid.textContent = "";
+    const cards = [
+      ["SIZE CRUSH", `${formatBytes(r.in_stats.size_bytes)} → ${formatBytes(r.out_stats.size_bytes)}`, false],
+      ["BITRATE", `${inKb}k → ${outKb} kbps`, false],
+      ["DIGNITY REMOVED", `${savedPct}% smaller`, true],
+      ["CODEC / HOPS", `${r.out_stats.codec_name.toUpperCase()} (${r.stages_run} stages)`, false],
+    ];
+    cards.forEach(([label, val, good]) => {
+      const card = document.createElement("div");
+      card.className = "stat-card";
+      const lbl = document.createElement("div");
+      lbl.className = "stat-label";
+      lbl.textContent = label;
+      const valDiv = document.createElement("div");
+      valDiv.className = good ? "stat-value good" : "stat-value";
+      valDiv.textContent = val;
+      card.append(lbl, valDiv);
+      grid.appendChild(card);
+    });
 
     const wb = $("warnings-box");
     if (r.warnings && r.warnings.length > 0) {

@@ -5,12 +5,36 @@ use bitrate_destroyer_core::{
     resolve_output_path, AudioStats, DegradationPreset, DestroyOptions, DestroyResult,
     FfmpegHealth,
 };
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 use tauri::http::{header, Response, StatusCode};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, State};
 
 static PREVIEW_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Default)]
+struct AllowedPaths(Arc<RwLock<HashSet<PathBuf>>>);
+
+impl AllowedPaths {
+    fn allow(&self, path: &Path) {
+        let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        if let Ok(mut guard) = self.0.write() {
+            guard.insert(canon);
+        }
+    }
+
+    fn is_allowed(&self, path: &Path) -> bool {
+        let Ok(canon) = std::fs::canonicalize(path) else {
+            return false;
+        };
+        self.0
+            .read()
+            .map(|guard| guard.contains(&canon))
+            .unwrap_or(false)
+    }
+}
 
 #[tauri::command]
 fn get_presets() -> Vec<DegradationPreset> {
@@ -43,7 +67,11 @@ async fn probe_file(
 }
 
 #[tauri::command]
-async fn expand_paths(paths: Vec<String>) -> Result<Vec<String>, String> {
+async fn expand_paths(
+    allowed: State<'_, AllowedPaths>,
+    paths: Vec<String>,
+) -> Result<Vec<String>, String> {
+    let allowed = allowed.inner().clone();
     tokio::task::spawn_blocking(move || {
         const MEDIA_EXTS: &[&str] = &[
             "mp3", "wav", "flac", "ogg", "m4a", "aac", "opus", "wma", "amr", "aiff", "mp4",
@@ -53,6 +81,7 @@ async fn expand_paths(paths: Vec<String>) -> Result<Vec<String>, String> {
         for raw in paths {
             let p = PathBuf::from(&raw);
             if p.is_file() {
+                allowed.allow(&p);
                 out.push(p.display().to_string());
             } else if p.is_dir() {
                 if let Ok(entries) = std::fs::read_dir(&p) {
@@ -69,7 +98,10 @@ async fn expand_paths(paths: Vec<String>) -> Result<Vec<String>, String> {
                         })
                         .collect();
                     dir_files.sort();
-                    out.extend(dir_files.into_iter().map(|c| c.display().to_string()));
+                    for c in dir_files {
+                        allowed.allow(&c);
+                        out.push(c.display().to_string());
+                    }
                 }
             }
         }
@@ -80,8 +112,9 @@ async fn expand_paths(paths: Vec<String>) -> Result<Vec<String>, String> {
 }
 
 #[tauri::command]
-async fn pick_files() -> Result<Vec<String>, String> {
-    tokio::task::spawn_blocking(|| {
+async fn pick_files(allowed: State<'_, AllowedPaths>) -> Result<Vec<String>, String> {
+    let allowed = allowed.inner().clone();
+    tokio::task::spawn_blocking(move || {
         let files = rfd::FileDialog::new()
             .set_title("Select Audio / Video Files to Destroy")
             .add_filter(
@@ -96,7 +129,10 @@ async fn pick_files() -> Result<Vec<String>, String> {
         files
             .unwrap_or_default()
             .into_iter()
-            .map(|p| p.display().to_string())
+            .map(|p| {
+                allowed.allow(&p);
+                p.display().to_string()
+            })
             .collect()
     })
     .await
@@ -132,12 +168,15 @@ async fn pick_folder() -> Result<Option<String>, String> {
 #[tauri::command]
 async fn destroy_file(
     app: AppHandle,
+    allowed: State<'_, AllowedPaths>,
     input_path: String,
     output_dir: Option<String>,
     options: DestroyOptions,
 ) -> Result<DestroyResult, String> {
+    let allowed = allowed.inner().clone();
     tokio::task::spawn_blocking(move || {
         let in_path = PathBuf::from(&input_path);
+        allowed.allow(&in_path);
         let preset = options.resolve_preset().map_err(|e| e.to_string())?;
         let fmt = options.resolved_format().map_err(|e| e.to_string())?;
         let has_video = if options.preserve_video {
@@ -156,10 +195,12 @@ async fn destroy_file(
             .map(PathBuf::from);
         let out_path =
             resolve_output_path(&in_path, out_dir_pb.as_deref(), &preset, &fmt, has_video);
-        destroy_audio_file_with_progress(&in_path, &out_path, &options, |progress| {
+        let res = destroy_audio_file_with_progress(&in_path, &out_path, &options, |progress| {
             let _ = app.emit("destroy-stage", &progress);
         })
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+        allowed.allow(&out_path);
+        Ok(res)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -168,11 +209,14 @@ async fn destroy_file(
 #[tauri::command]
 async fn preview_file(
     app: AppHandle,
+    allowed: State<'_, AllowedPaths>,
     input_path: String,
     mut options: DestroyOptions,
 ) -> Result<DestroyResult, String> {
+    let allowed = allowed.inner().clone();
     tokio::task::spawn_blocking(move || {
         let in_path = PathBuf::from(&input_path);
+        allowed.allow(&in_path);
         options.preserve_video = false;
         options.loop_seconds = Some(options.loop_seconds.unwrap_or(5.0).min(8.0).max(2.0));
         options.loops = Some(1);
@@ -182,10 +226,12 @@ async fn preview_file(
         let _ = std::fs::create_dir_all(&preview_dir);
         let seq = PREVIEW_COUNTER.fetch_add(1, Ordering::Relaxed) + 1;
         let out_path = preview_dir.join(format!("preview_{seq}_{}.{fmt}", preset.id));
-        destroy_audio_file_with_progress(&in_path, &out_path, &options, |progress| {
+        let res = destroy_audio_file_with_progress(&in_path, &out_path, &options, |progress| {
             let _ = app.emit("destroy-stage", &progress);
         })
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+        allowed.allow(&out_path);
+        Ok(res)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -286,8 +332,16 @@ fn guess_mime(path: &Path) -> &'static str {
 }
 
 pub fn run() {
+    let allowed_paths = AllowedPaths::default();
+    let allowed_for_proto = allowed_paths.clone();
+    #[cfg(windows)]
+    let tauri_origin = "http://tauri.localhost";
+    #[cfg(not(windows))]
+    let tauri_origin = "tauri://localhost";
+
     tauri::Builder::default()
-        .register_uri_scheme_protocol("pbx", |_ctx, req| {
+        .manage(allowed_paths)
+        .register_uri_scheme_protocol("pbx", move |_ctx, req| {
             let uri_str = req.uri().to_string();
             let parsed = url::Url::parse(&uri_str).ok();
             let file_path = parsed.and_then(|u| {
@@ -302,6 +356,13 @@ pub fn run() {
                     .body(Vec::new())
                     .unwrap();
             };
+
+            if !allowed_for_proto.is_allowed(&path) {
+                return Response::builder()
+                    .status(StatusCode::FORBIDDEN)
+                    .body(Vec::new())
+                    .unwrap();
+            }
 
             match std::fs::read(&path) {
                 Ok(bytes) => {
@@ -335,7 +396,8 @@ pub fn run() {
                                         format!("bytes {start}-{end}/{total}"),
                                     )
                                     .header(header::CONTENT_LENGTH, slice.len().to_string())
-                                    .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                                    .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+                                    .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, tauri_origin)
                                     .body(slice)
                                     .unwrap();
                             }
@@ -346,7 +408,8 @@ pub fn run() {
                         .header(header::CONTENT_TYPE, mime)
                         .header(header::ACCEPT_RANGES, "bytes")
                         .header(header::CONTENT_LENGTH, total.to_string())
-                        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+                        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, tauri_origin)
                         .body(bytes)
                         .unwrap()
                 }
