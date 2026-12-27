@@ -12,7 +12,7 @@
 //! `--allowed-host` without an external authentication gate (e.g. Cloudflare Access or
 //! reverse-proxy auth) is unsupported.
 
-use axum::body::Bytes;
+use axum::extract::rejection::JsonRejection;
 use axum::extract::{DefaultBodyLimit, Multipart, Path as AxumPath, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
@@ -441,26 +441,23 @@ async fn stage_handler(
     Json(stage)
 }
 
-async fn cancel_handler(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
-    if body.len() > MAX_CANCEL_BODY_BYTES {
-        return (
-            StatusCode::PAYLOAD_TOO_LARGE,
-            Json(serde_json::json!({ "error": "Cancel payload too large." })),
-        )
-            .into_response();
-    }
-    let req = if body.iter().all(|b| b.is_ascii_whitespace()) {
-        CancelRequest::default()
-    } else {
-        match serde_json::from_slice::<CancelRequest>(&body) {
-            Ok(parsed) => parsed,
-            Err(e) => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(serde_json::json!({ "error": format!("Invalid cancel JSON: {e}") })),
-                )
-                    .into_response();
-            }
+async fn cancel_handler(
+    State(state): State<Arc<AppState>>,
+    payload: std::result::Result<Json<CancelRequest>, JsonRejection>,
+) -> Response {
+    let Json(req) = match payload {
+        Ok(p) => p,
+        Err(rejection) => {
+            let status = match rejection.status() {
+                StatusCode::PAYLOAD_TOO_LARGE => StatusCode::PAYLOAD_TOO_LARGE,
+                StatusCode::UNSUPPORTED_MEDIA_TYPE => StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                _ => StatusCode::BAD_REQUEST,
+            };
+            return (
+                status,
+                Json(serde_json::json!({ "error": rejection.body_text() })),
+            )
+                .into_response();
         }
     };
     let cancelled = cancel_job(&state, req.job_id.as_deref());
