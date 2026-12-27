@@ -227,12 +227,16 @@ async fn pick_interruption_file(
 }
 
 #[tauri::command]
-async fn pick_folder() -> Result<Option<String>, String> {
-    tokio::task::spawn_blocking(|| {
+async fn pick_folder(allowed: State<'_, AllowedPaths>) -> Result<Option<String>, String> {
+    let allowed = allowed.inner().clone();
+    tokio::task::spawn_blocking(move || {
         rfd::FileDialog::new()
             .set_title("Select Default Output Folder")
             .pick_folder()
-            .map(|p| p.display().to_string())
+            .map(|p| {
+                allowed.allow(&p);
+                p.display().to_string()
+            })
     })
     .await
     .map_err(|e| e.to_string())
@@ -286,6 +290,14 @@ async fn destroy_file(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(PathBuf::from);
+        if let Some(ref dir) = out_dir_pb {
+            if !allowed.is_allowed_dir(dir) {
+                return Err(
+                    "Access denied: output folder must be selected via Browse… in this session."
+                        .into(),
+                );
+            }
+        }
         let out_path =
             resolve_output_path(&in_path, out_dir_pb.as_deref(), &preset, &fmt, has_video);
         let res = destroy_audio_file_with_control(
@@ -333,7 +345,7 @@ async fn preview_file(
             }
         }
         options.preserve_video = false;
-        options.loop_seconds = Some(options.loop_seconds.unwrap_or(5.0).clamp(2.0, 8.0));
+        options.loop_seconds = Some(options.loop_seconds.unwrap_or(5.0).clamp(2.0, 5.0));
         options.loops = Some(1);
         options.validate().map_err(|e| e.to_string())?;
         let preset = options.resolve_preset().map_err(|e| e.to_string())?;
@@ -495,8 +507,10 @@ fn handle_pbx_request(
             let mime = guess_mime(&path);
             if let Some(range_hdr) = range_hdr {
                 if let Some(spec) = range_hdr.strip_prefix("bytes=") {
-                    let first_range = spec.split(',').next().unwrap_or("");
-                    if let Some((start_raw, end_raw)) = first_range.split_once('-') {
+                    let first_range = spec.split(',').next().unwrap_or("").trim();
+                    let range_opt = if total == 0 {
+                        None
+                    } else if let Some((start_raw, end_raw)) = first_range.split_once('-') {
                         let start_str = start_raw.trim();
                         let end_str = end_raw.trim();
                         let (start_opt, end_opt) = if start_str.is_empty() {
@@ -519,25 +533,39 @@ fn handle_pbx_request(
                             };
                             (s, e)
                         };
-                        if let (Some(start), Some(end)) = (start_opt, end_opt) {
-                            if start <= end && start < total {
-                                let slice = bytes[start..=end].to_vec();
-                                return Response::builder()
-                                    .status(StatusCode::PARTIAL_CONTENT)
-                                    .header(header::CONTENT_TYPE, mime)
-                                    .header(header::ACCEPT_RANGES, "bytes")
-                                    .header(
-                                        header::CONTENT_RANGE,
-                                        format!("bytes {start}-{end}/{total}"),
-                                    )
-                                    .header(header::CONTENT_LENGTH, slice.len().to_string())
-                                    .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
-                                    .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, tauri_origin)
-                                    .body(slice)
-                                    .unwrap();
+                        match (start_opt, end_opt) {
+                            (Some(start), Some(end)) if start <= end && start < total => {
+                                Some((start, end))
                             }
+                            _ => None,
                         }
-                    }
+                    } else {
+                        None
+                    };
+                    let Some((start, end)) = range_opt else {
+                        return Response::builder()
+                            .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                            .header(header::ACCEPT_RANGES, "bytes")
+                            .header(header::CONTENT_RANGE, format!("bytes */{total}"))
+                            .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+                            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, tauri_origin)
+                            .body(Vec::new())
+                            .unwrap();
+                    };
+                    let slice = bytes[start..=end].to_vec();
+                    return Response::builder()
+                        .status(StatusCode::PARTIAL_CONTENT)
+                        .header(header::CONTENT_TYPE, mime)
+                        .header(header::ACCEPT_RANGES, "bytes")
+                        .header(
+                            header::CONTENT_RANGE,
+                            format!("bytes {start}-{end}/{total}"),
+                        )
+                        .header(header::CONTENT_LENGTH, slice.len().to_string())
+                        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+                        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, tauri_origin)
+                        .body(slice)
+                        .unwrap();
                 }
             }
             Response::builder()
@@ -641,6 +669,12 @@ mod tests {
         allowed.allow(&child);
         assert!(allowed.is_allowed(&child));
         assert!(!allowed.is_allowed(&secret_sibling));
+
+        // Unauthorized output directory must be rejected until explicitly allowed via pick_folder.
+        let unauth_out = TempDir::new().unwrap();
+        assert!(!allowed.is_allowed_dir(unauth_out.path()));
+        allowed.allow(unauth_out.path());
+        assert!(allowed.is_allowed_dir(unauth_out.path()));
     }
 
     #[test]

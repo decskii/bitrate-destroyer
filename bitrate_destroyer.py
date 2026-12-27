@@ -10,6 +10,7 @@ G.726 ADPCM + GSM 06.10 / OpenCORE AMR-NB + ultra-low-bitrate MPEG-2.5 Layer III
 from __future__ import annotations
 
 import argparse
+import contextlib
 from dataclasses import dataclass, replace
 import json
 import math
@@ -301,6 +302,8 @@ def probe_audio(
                 ffprobe_bin,
                 "-v",
                 "error",
+                "-protocol_whitelist",
+                "file,pipe",
                 "-select_streams",
                 "a:0",
                 "-show_entries",
@@ -572,11 +575,15 @@ def plan_pipeline_commands(
                     "-hide_banner",
                     "-loglevel",
                     "error",
+                    "-protocol_whitelist",
+                    "file,pipe",
                     "-i",
                     str(input_path),
                     "-filter_complex",
                     filtergraph,
                     "-vn",
+                    "-map_metadata",
+                    "-1",
                     "-c:a",
                     "libopencore_amrnb",
                     "-b:a",
@@ -602,11 +609,15 @@ def plan_pipeline_commands(
                     "-hide_banner",
                     "-loglevel",
                     "error",
+                    "-protocol_whitelist",
+                    "file,pipe",
                     "-i",
                     str(input_path),
                     "-filter_complex",
                     filtergraph,
                     "-vn",
+                    "-map_metadata",
+                    "-1",
                     "-c:a",
                     wav_codec,
                     "-ar",
@@ -632,11 +643,15 @@ def plan_pipeline_commands(
                 "-hide_banner",
                 "-loglevel",
                 "error",
+                "-protocol_whitelist",
+                "file,pipe",
                 "-i",
                 str(input_path),
                 "-filter_complex",
                 filtergraph,
                 "-vn",
+                "-map_metadata",
+                "-1",
                 "-c:a",
                 mp3_encoder,
                 "-b:a",
@@ -678,6 +693,8 @@ def plan_pipeline_commands(
             "-hide_banner",
             "-loglevel",
             "error",
+            "-protocol_whitelist",
+            "file,pipe",
             "-i",
             str(input_path),
             "-filter_complex",
@@ -729,6 +746,8 @@ def plan_pipeline_commands(
                     "-hide_banner",
                     "-loglevel",
                     "error",
+                    "-protocol_whitelist",
+                    "file,pipe",
                     "-i",
                     str(current_file),
                     "-c:a",
@@ -749,7 +768,12 @@ def plan_pipeline_commands(
             warnings.append("'g726' encoder unavailable; skipping G.726 ADPCM hop.")
 
     # Stage 3: Optional GSM 06.10 Full Rate (13 kbps) hop
-    current_input_args: list[str] = ["-i", str(current_file)]
+    current_input_args: list[str] = [
+        "-protocol_whitelist",
+        "file,pipe",
+        "-i",
+        str(current_file),
+    ]
     if use_gsm:
         if "libgsm" in encoders:
             stage3_file = work_dir / "03_cellular.gsm"
@@ -771,7 +795,14 @@ def plan_pipeline_commands(
                 ]
             )
             current_file = stage3_file
-            current_input_args = ["-f", "gsm", "-i", str(current_file)]
+            current_input_args = [
+                "-protocol_whitelist",
+                "file,pipe",
+                "-f",
+                "gsm",
+                "-i",
+                str(current_file),
+            ]
         elif strict_codecs:
             raise BitrateDestroyerError("FFmpeg lacks required 'libgsm' encoder.")
         else:
@@ -800,7 +831,12 @@ def plan_pipeline_commands(
             ]
         )
         current_file = stage4_file
-        current_input_args = ["-i", str(current_file)]
+        current_input_args = [
+            "-protocol_whitelist",
+            "file,pipe",
+            "-i",
+            str(current_file),
+        ]
 
     # Stage 5: Final output encoding (mp3, amr, or G.711 A-law wav)
     if output_format == "amr":
@@ -818,6 +854,8 @@ def plan_pipeline_commands(
                 "error",
                 *current_input_args,
                 "-vn",
+                "-map_metadata",
+                "-1",
                 "-c:a",
                 "libopencore_amrnb",
                 "-b:a",
@@ -846,6 +884,8 @@ def plan_pipeline_commands(
                 "error",
                 *current_input_args,
                 "-vn",
+                "-map_metadata",
+                "-1",
                 "-c:a",
                 wav_codec,
                 "-ar",
@@ -875,6 +915,8 @@ def plan_pipeline_commands(
             "error",
             *current_input_args,
             "-vn",
+            "-map_metadata",
+            "-1",
             "-c:a",
             mp3_encoder,
             "-b:a",
@@ -1017,10 +1059,8 @@ def destroy_audio_file(
             ) from exc
     finally:
         if staged_path is not None and not committed:
-            try:
+            with contextlib.suppress(OSError):
                 staged_path.unlink(missing_ok=True)
-            except OSError:
-                pass
 
     return in_stats, out_stats, warnings
 

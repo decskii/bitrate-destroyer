@@ -12,7 +12,8 @@
 //! `--allowed-host` without an external authentication gate (e.g. Cloudflare Access or
 //! reverse-proxy auth) is unsupported.
 
-use axum::extract::{DefaultBodyLimit, Multipart, Path as AxumPath, Request, State};
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, Multipart, Path as AxumPath, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Json, Response};
@@ -30,8 +31,9 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 use tempfile::TempDir;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 const INDEX_HTML: &str = include_str!("../../../ui/index.html");
 const STYLE_CSS: &str = include_str!("../../../ui/style.css");
@@ -41,6 +43,7 @@ const MAX_CONCURRENT_JOBS: usize = 4;
 const MAX_UPLOAD_BYTES: usize = 100 * 1024 * 1024; // 100 MB per media upload
 const MAX_INTERRUPTION_BYTES: usize = 15 * 1024 * 1024; // 15 MB per interruption clip
 const MAX_BODY_LIMIT: usize = MAX_UPLOAD_BYTES + MAX_INTERRUPTION_BYTES + 2 * 1024 * 1024;
+const UPLOAD_CHUNK_TIMEOUT_SECS: u64 = 30;
 
 const WEB_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; media-src 'self' blob:; img-src 'self' data: blob:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 
@@ -57,9 +60,14 @@ struct AppState {
     job_order: RwLock<VecDeque<String>>,
     next_id: AtomicU64,
     active_jobs: AtomicUsize,
-    current_stage: RwLock<Option<StageProgress>>,
+    stages: RwLock<HashMap<String, StageProgress>>,
     active_cancels: RwLock<HashMap<String, Arc<AtomicBool>>>,
     allowed_host: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct StageQuery {
+    job_id: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -86,7 +94,11 @@ fn cancel_job(state: &AppState, target_job_id: Option<&str>) -> bool {
     let Ok(guard) = state.active_cancels.read() else {
         return false;
     };
-    if let Some(id) = target_job_id.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(raw) = target_job_id {
+        let id = raw.trim();
+        if id.is_empty() {
+            return false;
+        }
         if let Some(flag) = guard.get(id) {
             flag.store(true, Ordering::Relaxed);
             return true;
@@ -105,30 +117,69 @@ struct WebDestroyResponse {
     result: DestroyResult,
 }
 
-fn extract_hostname(authority: &str) -> &str {
+fn parse_host_authority(authority: &str) -> Option<&str> {
     let trimmed = authority.trim();
-    if let Some(rest) = trimmed.strip_prefix('[') {
-        if let Some(end) = rest.find(']') {
-            return &trimmed[..=end + 1];
-        }
-        return "";
+    if trimmed.is_empty()
+        || trimmed.chars().any(|c| {
+            matches!(c, '/' | '@' | '\\' | '?' | '#') || c.is_whitespace() || c.is_control()
+        })
+    {
+        return None;
     }
-    trimmed.split(':').next().unwrap_or("").trim()
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let end = rest.find(']')?;
+        let host = &trimmed[..=end + 1];
+        let after = &rest[end + 1..];
+        if after.is_empty() {
+            return Some(host);
+        }
+        let port = after.strip_prefix(':')?;
+        if !port.is_empty()
+            && port.chars().all(|c| c.is_ascii_digit())
+            && port.parse::<u16>().is_ok()
+        {
+            return Some(host);
+        }
+        return None;
+    }
+    if let Some((host, port)) = trimmed.split_once(':') {
+        if host.is_empty()
+            || port.is_empty()
+            || port.contains(':')
+            || !port.chars().all(|c| c.is_ascii_digit())
+            || port.parse::<u16>().is_err()
+        {
+            return None;
+        }
+        return Some(host);
+    }
+    Some(trimmed)
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    parse_host_authority(host)
+        .map(|h| {
+            matches!(
+                h.to_ascii_lowercase().as_str(),
+                "127.0.0.1" | "localhost" | "[::1]"
+            )
+        })
+        .unwrap_or(false)
 }
 
 pub fn is_allowed_host(host: &str, extra_host: Option<&str>) -> bool {
-    let trimmed = host.trim();
-    if trimmed.contains('/') || trimmed.contains('@') || trimmed.contains(' ') {
+    let Some(bare) = parse_host_authority(host) else {
         return false;
-    }
-    let bare = extract_hostname(trimmed).to_ascii_lowercase();
-    if matches!(bare.as_str(), "127.0.0.1" | "localhost" | "[::1]") {
+    };
+    let lower = bare.to_ascii_lowercase();
+    if matches!(lower.as_str(), "127.0.0.1" | "localhost" | "[::1]") {
         return true;
     }
     if let Some(extra) = extra_host {
-        let extra_bare = extract_hostname(extra).to_ascii_lowercase();
-        if !extra_bare.is_empty() && bare == extra_bare {
-            return true;
+        if let Some(extra_bare) = parse_host_authority(extra) {
+            if !extra_bare.is_empty() && lower == extra_bare.to_ascii_lowercase() {
+                return true;
+            }
         }
     }
     false
@@ -145,69 +196,8 @@ pub fn is_allowed_origin(origin: &str, extra_host: Option<&str>) -> bool {
     false
 }
 
-async fn security_middleware(
-    State(state): State<Arc<AppState>>,
-    req: Request,
-    next: Next,
-) -> Response {
-    let path = req.uri().path().to_string();
-    let extra = state.allowed_host.as_deref();
-    let is_https = req
-        .headers()
-        .get("x-forwarded-proto")
-        .and_then(|v| v.to_str().ok())
-        .map(|v| v.eq_ignore_ascii_case("https"))
-        .unwrap_or(false);
-
-    // 1. DNS rebinding protection: Host must be localhost/127.0.0.1 or configured --allowed-host
-    if let Some(host) = req
-        .headers()
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-    {
-        if !is_allowed_host(host, extra) {
-            return (
-                StatusCode::FORBIDDEN,
-                Json(serde_json::json!({ "error": "Forbidden Host header." })),
-            )
-                .into_response();
-        }
-    }
-
-    // 2. CSRF protection on state-changing requests (POST)
-    if req.method() == Method::POST {
-        if let Some(origin) = req
-            .headers()
-            .get(header::ORIGIN)
-            .and_then(|v| v.to_str().ok())
-        {
-            if !is_allowed_origin(origin, extra) {
-                return (
-                    StatusCode::FORBIDDEN,
-                    Json(serde_json::json!({ "error": "Cross-origin POST rejected." })),
-                )
-                    .into_response();
-            }
-        }
-        if let Some(sfs) = req
-            .headers()
-            .get("sec-fetch-site")
-            .and_then(|v| v.to_str().ok())
-        {
-            if !matches!(sfs, "same-origin" | "none") {
-                return (
-                    StatusCode::FORBIDDEN,
-                    Json(serde_json::json!({ "error": "Cross-site request rejected." })),
-                )
-                    .into_response();
-            }
-        }
-    }
-
-    let mut resp = next.run(req).await;
+fn apply_security_headers(resp: &mut Response, path: &str, emit_hsts: bool) {
     let headers = resp.headers_mut();
-
-    // 3. OWASP / Cloudflare-grade security response headers
     headers.insert(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(WEB_CSP),
@@ -226,10 +216,14 @@ async fn security_middleware(
         HeaderValue::from_static("same-origin"),
     );
     headers.insert(
+        "cross-origin-opener-policy",
+        HeaderValue::from_static("same-origin"),
+    );
+    headers.insert(
         "permissions-policy",
         HeaderValue::from_static("camera=(), microphone=(), geolocation=()"),
     );
-    if is_https {
+    if emit_hsts {
         headers.insert(
             header::STRICT_TRANSPORT_SECURITY,
             HeaderValue::from_static("max-age=31536000; includeSubDomains"),
@@ -238,7 +232,76 @@ async fn security_middleware(
     if path.starts_with("/api/") {
         headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     }
+}
 
+async fn security_middleware(
+    State(state): State<Arc<AppState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let path = req.uri().path().to_string();
+    let extra = state.allowed_host.as_deref();
+    let is_https = req
+        .headers()
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.eq_ignore_ascii_case("https"))
+        .unwrap_or(false);
+
+    // 1. DNS rebinding protection: require exactly one valid UTF-8 Host matching allowlist
+    let host_values: Vec<_> = req.headers().get_all(header::HOST).iter().collect();
+    let host_ok = if host_values.len() == 1 {
+        host_values[0].to_str().ok()
+    } else {
+        None
+    };
+    let Some(host_str) = host_ok.filter(|h| is_allowed_host(h, extra)) else {
+        let mut resp = (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "Forbidden Host header." })),
+        )
+            .into_response();
+        apply_security_headers(&mut resp, &path, false);
+        return resp;
+    };
+    let emit_hsts = state.allowed_host.is_some() && is_https && !is_loopback_host(host_str);
+
+    // 2. CSRF protection on state-changing requests (POST)
+    if req.method() == Method::POST {
+        for origin_val in req.headers().get_all(header::ORIGIN) {
+            let allowed = origin_val
+                .to_str()
+                .ok()
+                .is_some_and(|o| is_allowed_origin(o, extra));
+            if !allowed {
+                let mut resp = (
+                    StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({ "error": "Cross-origin POST rejected." })),
+                )
+                    .into_response();
+                apply_security_headers(&mut resp, &path, emit_hsts);
+                return resp;
+            }
+        }
+        for sfs_val in req.headers().get_all("sec-fetch-site") {
+            let allowed = sfs_val
+                .to_str()
+                .ok()
+                .is_some_and(|sfs| matches!(sfs, "same-origin" | "none"));
+            if !allowed {
+                let mut resp = (
+                    StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({ "error": "Cross-site request rejected." })),
+                )
+                    .into_response();
+                apply_security_headers(&mut resp, &path, emit_hsts);
+                return resp;
+            }
+        }
+    }
+
+    let mut resp = next.run(req).await;
+    apply_security_headers(&mut resp, &path, emit_hsts);
     resp
 }
 
@@ -257,10 +320,24 @@ fn sanitize_filename(name: &str) -> String {
             }
         })
         .collect();
-    if cleaned.is_empty() {
-        "caller_audio.wav".into()
+    let trimmed = cleaned.trim_matches(|c| c == '.' || c == ' ');
+    if trimmed.is_empty() {
+        return "caller_audio.wav".into();
+    }
+    let (stem, ext) = match trimmed.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() && !e.is_empty() && e.len() <= 16 => (s, Some(e)),
+        _ => (trimmed, None),
+    };
+    let stem_clean = stem.trim_end_matches(['.', ' ']);
+    let stem_capped: String = stem_clean.chars().take(100).collect();
+    let stem_final = if stem_capped.is_empty() {
+        "caller_audio"
     } else {
-        cleaned
+        stem_capped.as_str()
+    };
+    match ext {
+        Some(e) => format!("{stem_final}.{e}"),
+        None => stem_final.to_string(),
     }
 }
 
@@ -305,21 +382,50 @@ async fn js_handler() -> impl IntoResponse {
     )
 }
 
-async fn stage_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let stage = state.current_stage.read().ok().and_then(|g| g.clone());
+async fn favicon_handler() -> StatusCode {
+    StatusCode::NO_CONTENT
+}
+
+async fn stage_handler(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<StageQuery>,
+) -> impl IntoResponse {
+    let stage = state.stages.read().ok().and_then(|g| {
+        if let Some(id) = query
+            .job_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            g.get(id).cloned()
+        } else {
+            g.values().next().cloned()
+        }
+    });
     Json(stage)
 }
 
-async fn cancel_handler(
-    State(state): State<Arc<AppState>>,
-    body: Option<Json<CancelRequest>>,
-) -> impl IntoResponse {
-    let target = body.and_then(|Json(req)| req.job_id);
-    let cancelled = cancel_job(&state, target.as_deref());
+async fn cancel_handler(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
+    let req = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        CancelRequest::default()
+    } else {
+        match serde_json::from_slice::<CancelRequest>(&body) {
+            Ok(parsed) => parsed,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": format!("Invalid cancel JSON: {e}") })),
+                )
+                    .into_response();
+            }
+        }
+    };
+    let cancelled = cancel_job(&state, req.job_id.as_deref());
     (
         StatusCode::OK,
         Json(serde_json::json!({ "cancelled": cancelled })),
     )
+        .into_response()
 }
 
 async fn presets_handler() -> impl IntoResponse {
@@ -328,7 +434,7 @@ async fn presets_handler() -> impl IntoResponse {
 
 async fn health_handler() -> impl IntoResponse {
     // Web mode never accepts arbitrary binary paths over HTTP; always uses system PATH.
-    let h = tokio::task::spawn_blocking(move || check_ffmpeg_health(None, None))
+    let mut h = tokio::task::spawn_blocking(move || check_ffmpeg_health(None, None))
         .await
         .unwrap_or_else(|e| bitrate_destroyer_core::FfmpegHealth {
             ffmpeg_found: false,
@@ -343,6 +449,9 @@ async fn health_handler() -> impl IntoResponse {
             has_amrnb: false,
             error: Some(e.to_string()),
         });
+    // Never leak server filesystem binary paths over HTTP.
+    h.ffmpeg_path = None;
+    h.ffprobe_path = None;
     Json(h)
 }
 
@@ -366,20 +475,38 @@ fn evict_old_jobs(state: &AppState) {
     }
 }
 
-async fn stream_field_to_file(
+async fn read_with_upload_timeout<F, T>(
+    fut: F,
+    timeout: Duration,
+) -> std::result::Result<T, (StatusCode, String)>
+where
+    F: std::future::Future<Output = T>,
+{
+    tokio::time::timeout(timeout, fut).await.map_err(|_| {
+        (
+            StatusCode::REQUEST_TIMEOUT,
+            "Upload timed out waiting for data.".to_string(),
+        )
+    })
+}
+
+async fn stream_field_to_file_with_timeout(
     field: &mut axum::extract::multipart::Field<'_>,
     dest: &Path,
     max_bytes: usize,
+    chunk_timeout: Duration,
 ) -> Result<usize, (StatusCode, String)> {
     let mut file = tokio::fs::File::create(dest)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let mut written: usize = 0;
-    while let Some(chunk) = field
-        .chunk()
-        .await
-        .map_err(|e| (StatusCode::BAD_REQUEST, format!("Upload error: {e}")))?
-    {
+    loop {
+        let next = read_with_upload_timeout(field.chunk(), chunk_timeout).await?;
+        let Some(chunk) =
+            next.map_err(|e| (StatusCode::BAD_REQUEST, format!("Upload error: {e}")))?
+        else {
+            break;
+        };
         written = written.saturating_add(chunk.len());
         if written > max_bytes {
             return Err((
@@ -398,6 +525,20 @@ async fn stream_field_to_file(
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(written)
+}
+
+async fn stream_field_to_file(
+    field: &mut axum::extract::multipart::Field<'_>,
+    dest: &Path,
+    max_bytes: usize,
+) -> Result<usize, (StatusCode, String)> {
+    stream_field_to_file_with_timeout(
+        field,
+        dest,
+        max_bytes,
+        Duration::from_secs(UPLOAD_CHUNK_TIMEOUT_SECS),
+    )
+    .await
 }
 
 fn generate_job_id(next_id: &AtomicU64) -> String {
@@ -469,8 +610,20 @@ async fn handle_process(
     let mut cancel_key: Option<String> = None;
     let mut options = DestroyOptions::default();
 
+    let chunk_timeout = Duration::from_secs(UPLOAD_CHUNK_TIMEOUT_SECS);
     loop {
-        let next = match multipart.next_field().await {
+        let next_res = match tokio::time::timeout(chunk_timeout, multipart.next_field()).await {
+            Ok(r) => r,
+            Err(_) => {
+                let _ = std::fs::remove_dir_all(&job_dir);
+                return (
+                    StatusCode::REQUEST_TIMEOUT,
+                    Json(serde_json::json!({ "error": "Upload timed out waiting for data." })),
+                )
+                    .into_response();
+            }
+        };
+        let next = match next_res {
             Ok(Some(f)) => f,
             Ok(None) => break,
             Err(e) => {
@@ -497,7 +650,16 @@ async fn handle_process(
                 .file_name()
                 .map(sanitize_filename)
                 .unwrap_or_else(|| "caller_audio.wav".to_string());
-            let dest = job_dir.join(format!("input_{fname}"));
+            let in_dir = job_dir.join("in");
+            if let Err(e) = std::fs::create_dir_all(&in_dir) {
+                let _ = std::fs::remove_dir_all(&job_dir);
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": e.to_string() })),
+                )
+                    .into_response();
+            }
+            let dest = in_dir.join(&fname);
             match stream_field_to_file(&mut field, &dest, MAX_UPLOAD_BYTES).await {
                 Ok(n) if n > 0 => input_path = Some(dest),
                 Ok(_) => {
@@ -530,11 +692,33 @@ async fn handle_process(
                 }
             }
         } else if name == "client_job_id" {
-            if let Ok(text) = field.text().await {
-                cancel_key = sanitize_client_job_id(&text);
+            match tokio::time::timeout(chunk_timeout, field.text()).await {
+                Ok(Ok(text)) => {
+                    cancel_key = sanitize_client_job_id(&text);
+                }
+                Ok(Err(_)) => {}
+                Err(_) => {
+                    let _ = std::fs::remove_dir_all(&job_dir);
+                    return (
+                        StatusCode::REQUEST_TIMEOUT,
+                        Json(serde_json::json!({ "error": "Upload timed out waiting for data." })),
+                    )
+                        .into_response();
+                }
             }
         } else if name == "options" {
-            match field.text().await {
+            let text_res = match tokio::time::timeout(chunk_timeout, field.text()).await {
+                Ok(r) => r,
+                Err(_) => {
+                    let _ = std::fs::remove_dir_all(&job_dir);
+                    return (
+                        StatusCode::REQUEST_TIMEOUT,
+                        Json(serde_json::json!({ "error": "Upload timed out waiting for data." })),
+                    )
+                        .into_response();
+                }
+            };
+            match text_res {
                 Ok(text) => match serde_json::from_str::<DestroyOptions>(&text) {
                     Ok(parsed) => options = parsed,
                     Err(e) => {
@@ -578,7 +762,7 @@ async fn handle_process(
 
     if is_preview {
         options.preserve_video = false;
-        options.loop_seconds = Some(options.loop_seconds.unwrap_or(5.0).clamp(2.0, 8.0));
+        options.loop_seconds = Some(options.loop_seconds.unwrap_or(5.0).clamp(2.0, 5.0));
         options.loops = Some(1);
     }
 
@@ -618,13 +802,29 @@ async fn handle_process(
     let out_dir = job_dir.join("out");
     let opts_clone = options.clone();
     let state_for_progress = Arc::clone(&state);
-    let cancel_id = cancel_key.unwrap_or_else(|| job_id.clone());
     let cancel_arc = Arc::new(AtomicBool::new(false));
-    if let Ok(mut guard) = state.active_cancels.write() {
-        guard.insert(cancel_id.clone(), Arc::clone(&cancel_arc));
-    }
+    let cancel_id = {
+        let mut guard = match state.active_cancels.write() {
+            Ok(g) => g,
+            Err(_) => {
+                let _ = std::fs::remove_dir_all(&job_dir);
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": "Server state lock poisoned." })),
+                )
+                    .into_response();
+            }
+        };
+        let chosen = match cancel_key {
+            Some(ref k) if !guard.contains_key(k) => k.clone(),
+            _ => job_id.clone(),
+        };
+        guard.insert(chosen.clone(), Arc::clone(&cancel_arc));
+        chosen
+    };
 
     let cancel_for_task = Arc::clone(&cancel_arc);
+    let stage_key = cancel_id.clone();
     let res = tokio::task::spawn_blocking(move || {
         let has_video = if opts_clone.preserve_video {
             find_binary("ffprobe", None)
@@ -653,15 +853,22 @@ async fn handle_process(
             &opts_clone,
             Some(&cancel_for_task),
             |progress| {
-                if let Ok(mut g) = state_for_progress.current_stage.write() {
-                    *g = Some(progress);
+                if let Ok(mut g) = state_for_progress.stages.write() {
+                    g.insert(stage_key.clone(), progress);
                 }
             },
         );
-        if let Ok(mut g) = state_for_progress.current_stage.write() {
-            *g = None;
+        if let Ok(mut g) = state_for_progress.stages.write() {
+            g.remove(&stage_key);
         }
-        let result = result?;
+        let mut result = result?;
+        // Never leak server temp directory paths in HTTP responses.
+        result.input_path = Path::new(&result.input_path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("input")
+            .to_string();
+        result.output_path = download_name.clone();
         Ok::<_, DestroyerError>((output_path, download_name, result))
     })
     .await;
@@ -729,6 +936,43 @@ async fn preview_handler(State(state): State<Arc<AppState>>, multipart: Multipar
     handle_process(state, multipart, true).await
 }
 
+fn parse_byte_range(range_hdr: &str, total: usize) -> Option<(usize, usize)> {
+    let spec = range_hdr.strip_prefix("bytes=")?;
+    let first = spec.split(',').next()?.trim();
+    let (start_raw, end_raw) = first.split_once('-')?;
+    let start_str = start_raw.trim();
+    let end_str = end_raw.trim();
+    if total == 0 {
+        return None;
+    }
+    let (start, end) = if start_str.is_empty() {
+        let suffix = end_str.parse::<usize>().ok().filter(|&n| n > 0)?;
+        (total.saturating_sub(suffix), total - 1)
+    } else {
+        let s = start_str.parse::<usize>().ok()?;
+        let e = if end_str.is_empty() {
+            total - 1
+        } else {
+            end_str.parse::<usize>().ok()?.min(total - 1)
+        };
+        (s, e)
+    };
+    if start <= end && start < total {
+        Some((start, end))
+    } else {
+        None
+    }
+}
+
+fn range_not_satisfiable(total: usize) -> Response {
+    let mut headers = HeaderMap::new();
+    headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    if let Ok(cr) = HeaderValue::from_str(&format!("bytes */{total}")) {
+        headers.insert(header::CONTENT_RANGE, cr);
+    }
+    (StatusCode::RANGE_NOT_SATISFIABLE, headers).into_response()
+}
+
 async fn audio_handler(
     State(state): State<Arc<AppState>>,
     AxumPath((job_id, kind)): AxumPath<(String, String)>,
@@ -748,71 +992,58 @@ async fn audio_handler(
         }
     };
 
-    match tokio::fs::read(&path).await {
-        Ok(bytes) => {
-            let total = bytes.len();
-            let mime = guess_mime(&path);
-            if let Some(range_hdr) = req_headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
-                if let Some(spec) = range_hdr.strip_prefix("bytes=") {
-                    let first = spec.split(',').next().unwrap_or("");
-                    if let Some((start_raw, end_raw)) = first.split_once('-') {
-                        let start_str = start_raw.trim();
-                        let end_str = end_raw.trim();
-                        let (start_opt, end_opt) = if start_str.is_empty() {
-                            match end_str.parse::<usize>().ok().filter(|&n| n > 0) {
-                                Some(suffix) => (
-                                    Some(total.saturating_sub(suffix)),
-                                    Some(total.saturating_sub(1)),
-                                ),
-                                None => (None, None),
-                            }
-                        } else {
-                            let s = start_str.parse::<usize>().ok();
-                            let e = if end_str.is_empty() {
-                                Some(total.saturating_sub(1))
-                            } else {
-                                end_str
-                                    .parse::<usize>()
-                                    .ok()
-                                    .map(|e| e.min(total.saturating_sub(1)))
-                            };
-                            (s, e)
-                        };
-                        if let (Some(start), Some(end)) = (start_opt, end_opt) {
-                            if start <= end && start < total {
-                                let slice = bytes[start..=end].to_vec();
-                                let mut headers = HeaderMap::new();
-                                headers
-                                    .insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
-                                headers.insert(
-                                    header::ACCEPT_RANGES,
-                                    HeaderValue::from_static("bytes"),
-                                );
-                                if let Ok(cr) =
-                                    HeaderValue::from_str(&format!("bytes {start}-{end}/{total}"))
-                                {
-                                    headers.insert(header::CONTENT_RANGE, cr);
-                                }
-                                if let Ok(cl) = HeaderValue::from_str(&slice.len().to_string()) {
-                                    headers.insert(header::CONTENT_LENGTH, cl);
-                                }
-                                return (StatusCode::PARTIAL_CONTENT, headers, slice)
-                                    .into_response();
-                            }
-                        }
-                    }
-                }
+    let mut file = match tokio::fs::File::open(&path).await {
+        Ok(f) => f,
+        Err(_) => return StatusCode::NOT_FOUND.into_response(),
+    };
+    let meta = match file.metadata().await {
+        Ok(m) => m,
+        Err(_) => return StatusCode::NOT_FOUND.into_response(),
+    };
+    let total = meta.len() as usize;
+    let mime = guess_mime(&path);
+
+    if let Some(range_hdr) = req_headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+        if range_hdr.starts_with("bytes=") {
+            let Some((start, end)) = parse_byte_range(range_hdr, total) else {
+                return range_not_satisfiable(total);
+            };
+            let len = end - start + 1;
+            if file
+                .seek(std::io::SeekFrom::Start(start as u64))
+                .await
+                .is_err()
+            {
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
+            let mut slice = Vec::with_capacity(len);
+            if file.take(len as u64).read_to_end(&mut slice).await.is_err() {
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
             }
             let mut headers = HeaderMap::new();
             headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
             headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-            if let Ok(cl) = HeaderValue::from_str(&total.to_string()) {
+            if let Ok(cr) = HeaderValue::from_str(&format!("bytes {start}-{end}/{total}")) {
+                headers.insert(header::CONTENT_RANGE, cr);
+            }
+            if let Ok(cl) = HeaderValue::from_str(&slice.len().to_string()) {
                 headers.insert(header::CONTENT_LENGTH, cl);
             }
-            (StatusCode::OK, headers, bytes).into_response()
+            return (StatusCode::PARTIAL_CONTENT, headers, slice).into_response();
         }
-        Err(_) => StatusCode::NOT_FOUND.into_response(),
     }
+
+    let mut bytes = Vec::with_capacity(total);
+    if file.read_to_end(&mut bytes).await.is_err() {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+    headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    if let Ok(cl) = HeaderValue::from_str(&total.to_string()) {
+        headers.insert(header::CONTENT_LENGTH, cl);
+    }
+    (StatusCode::OK, headers, bytes).into_response()
 }
 
 async fn download_handler(
@@ -850,7 +1081,7 @@ pub fn build_router(allowed_host: Option<String>) -> std::io::Result<Router> {
         job_order: RwLock::new(VecDeque::new()),
         next_id: AtomicU64::new(0),
         active_jobs: AtomicUsize::new(0),
-        current_stage: RwLock::new(None),
+        stages: RwLock::new(HashMap::new()),
         active_cancels: RwLock::new(HashMap::new()),
         allowed_host,
     });
@@ -859,6 +1090,7 @@ pub fn build_router(allowed_host: Option<String>) -> std::io::Result<Router> {
         .route("/", get(index_handler))
         .route("/style.css", get(css_handler))
         .route("/app.js", get(js_handler))
+        .route("/favicon.ico", get(favicon_handler))
         .route("/api/presets", get(presets_handler))
         .route("/api/health", get(health_handler))
         .route("/api/stage", get(stage_handler))
@@ -921,6 +1153,11 @@ mod tests {
         assert!(!is_allowed_host("127.0.0.1.evil.com:4747", None));
         assert!(!is_allowed_host("127.0.0.1@evil.com", None));
         assert!(!is_allowed_host("[::1", None));
+        assert!(!is_allowed_host("[::1]evil.com", None));
+        assert!(!is_allowed_host("[::1]:abc", None));
+        assert!(!is_allowed_host("localhost:abc", None));
+        assert!(!is_allowed_host("127.0.0.1:4747:80", None));
+        assert!(!is_allowed_host("", None));
     }
 
     #[test]
@@ -946,7 +1183,7 @@ mod tests {
             job_order: RwLock::new(VecDeque::new()),
             next_id: AtomicU64::new(0),
             active_jobs: AtomicUsize::new(0),
-            current_stage: RwLock::new(None),
+            stages: RwLock::new(HashMap::new()),
             active_cancels: RwLock::new(HashMap::new()),
             allowed_host: None,
         };
@@ -957,6 +1194,10 @@ mod tests {
             g.insert("job-a".into(), Arc::clone(&flag_a));
             g.insert("job-b".into(), Arc::clone(&flag_b));
         }
+
+        assert!(!cancel_job(&state, Some("")));
+        assert!(!flag_a.load(Ordering::Relaxed));
+        assert!(!flag_b.load(Ordering::Relaxed));
 
         assert!(cancel_job(&state, Some("job-a")));
         assert!(flag_a.load(Ordering::Relaxed));
@@ -1034,5 +1275,419 @@ mod tests {
         assert!(resp.starts_with("HTTP/1.1 200 OK"), "resp={resp}");
 
         server.abort();
+    }
+
+    fn assert_owasp_headers(resp: &str) {
+        let lower = resp.to_ascii_lowercase();
+        for hdr in [
+            "content-security-policy:",
+            "x-content-type-options: nosniff",
+            "x-frame-options: deny",
+            "referrer-policy: no-referrer",
+            "cross-origin-resource-policy: same-origin",
+            "cross-origin-opener-policy: same-origin",
+            "permissions-policy:",
+        ] {
+            assert!(lower.contains(hdr), "missing header '{hdr}' in:\n{resp}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_router_security_headers_and_strict_host_checks() {
+        let app = build_router(Some("pbx.example.com".into())).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // Missing Host -> 403 + OWASP headers
+        let resp = send_raw_request(
+            addr,
+            "GET /api/presets HTTP/1.1\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 403 Forbidden"), "resp={resp}");
+        assert_owasp_headers(&resp);
+
+        // Duplicate Host -> 403 + OWASP headers
+        let resp = send_raw_request(
+            addr,
+            "GET /api/presets HTTP/1.1\r\nHost: 127.0.0.1\r\nHost: evil.example.com\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 403 Forbidden"), "resp={resp}");
+        assert_owasp_headers(&resp);
+
+        // Disallowed Host -> 403 + OWASP headers
+        let resp = send_raw_request(
+            addr,
+            "GET / HTTP/1.1\r\nHost: [::1]evil.com\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 403 Forbidden"), "resp={resp}");
+        assert_owasp_headers(&resp);
+
+        // X-Forwarded-Proto: https on non-loopback host -> emits HSTS
+        let resp = send_raw_request(
+            addr,
+            "GET /api/presets HTTP/1.1\r\nHost: pbx.example.com\r\nX-Forwarded-Proto: https\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "resp={resp}");
+        assert_owasp_headers(&resp);
+        assert!(
+            resp.to_ascii_lowercase()
+                .contains("strict-transport-security: max-age=31536000; includesubdomains"),
+            "missing HSTS in:\n{resp}"
+        );
+
+        // X-Forwarded-Proto: https on loopback host -> MUST NOT emit HSTS
+        let resp = send_raw_request(
+            addr,
+            "GET /api/presets HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Forwarded-Proto: https\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "resp={resp}");
+        assert!(
+            !resp
+                .to_ascii_lowercase()
+                .contains("strict-transport-security:"),
+            "unexpected HSTS on loopback in:\n{resp}"
+        );
+
+        // Favicon returns 204 No Content
+        let resp = send_raw_request(
+            addr,
+            "GET /favicon.ico HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 204 No Content"), "resp={resp}");
+
+        // Malformed /api/cancel JSON -> 400
+        let resp = send_raw_request(
+            addr,
+            "POST /api/cancel HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 9\r\nConnection: close\r\n\r\n{bad json",
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 400 Bad Request"), "resp={resp}");
+
+        // Empty job_id -> 200 {"cancelled": false}
+        let resp = send_raw_request(
+            addr,
+            "POST /api/cancel HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 13\r\nConnection: close\r\n\r\n{\"job_id\":\"\"}",
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "resp={resp}");
+        assert!(resp.contains("\"cancelled\":false"), "resp={resp}");
+
+        // /api/health omits ffmpeg_path and ffprobe_path
+        let resp = send_raw_request(
+            addr,
+            "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "resp={resp}");
+        let body = resp.split("\r\n\r\n").nth(1).unwrap_or("");
+        let health: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert!(health.get("ffmpeg_path").unwrap().is_null());
+        assert!(health.get("ffprobe_path").unwrap().is_null());
+
+        server.abort();
+    }
+
+    async fn send_raw_bytes(addr: SocketAddr, req: &[u8]) -> (String, Vec<u8>) {
+        use tokio::io::AsyncReadExt;
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        stream.write_all(req).await.unwrap();
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf).await.unwrap();
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&buf[..pos]).into_owned();
+            let body = buf[pos + 4..].to_vec();
+            (head, body)
+        } else {
+            (String::from_utf8_lossy(&buf).into_owned(), Vec::new())
+        }
+    }
+
+    #[tokio::test]
+    async fn test_end_to_end_preview_download_range_and_no_path_leak() {
+        let sample = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../samples/vivaldi_four_seasons_office_pbx_24kbps.mp3");
+        if !sample.is_file()
+            || find_binary("ffmpeg", None).is_err()
+            || find_binary("ffprobe", None).is_err()
+        {
+            return;
+        }
+        let sample_bytes = std::fs::read(&sample).unwrap();
+
+        let app = build_router(None).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let boundary = "----HoldLineBoundary99";
+        let mut body = Vec::new();
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"options\"\r\n\r\n{{\"preset\":\"dvla-dwp\",\"loop_seconds\":30}}\r\n"
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"vivaldi.mp3\"\r\nContent-Type: audio/mpeg\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(&sample_bytes);
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+        let mut req = format!(
+            "POST /api/preview HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: multipart/form-data; boundary={boundary}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        req.extend_from_slice(&body);
+
+        let (head, resp_body) = send_raw_bytes(addr, &req).await;
+        assert!(head.starts_with("HTTP/1.1 200 OK"), "head={head}");
+        let parsed: serde_json::Value = serde_json::from_slice(&resp_body).unwrap();
+        let job_id = parsed["job_id"].as_str().unwrap();
+        let out_path = parsed["result"]["output_path"].as_str().unwrap();
+        let in_path = parsed["result"]["input_path"].as_str().unwrap();
+        let dur = parsed["result"]["out_stats"]["duration_sec"]
+            .as_f64()
+            .unwrap();
+        assert!(dur <= 5.5, "preview duration should be <= 5.5s, got {dur}");
+        assert!(
+            !out_path.contains('/') && !out_path.contains('\\'),
+            "leaked path: {out_path}"
+        );
+        assert!(
+            !in_path.contains('/') && !in_path.contains('\\'),
+            "leaked path: {in_path}"
+        );
+        assert!(
+            !out_path.starts_with("input_"),
+            "unexpected input_ prefix: {out_path}"
+        );
+
+        // Download header has clean filename without input_ prefix
+        let (dl_head, _) = send_raw_bytes(
+            addr,
+            format!("GET /api/download/{job_id} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").as_bytes(),
+        )
+        .await;
+        assert!(dl_head.starts_with("HTTP/1.1 200 OK"), "dl_head={dl_head}");
+        assert!(
+            dl_head.contains("filename=\"vivaldi_dvla-dwp_8kbps.mp3\""),
+            "dl_head={dl_head}"
+        );
+
+        // Valid Range request -> 206 Partial Content
+        let (r206_head, r206_body) = send_raw_bytes(
+            addr,
+            format!("GET /api/audio/{job_id}/destroyed HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=0-99\r\nConnection: close\r\n\r\n").as_bytes(),
+        )
+        .await;
+        assert!(
+            r206_head.starts_with("HTTP/1.1 206 Partial Content"),
+            "r206_head={r206_head}"
+        );
+        assert_eq!(r206_body.len(), 100);
+
+        // Unsatisfiable Range request -> 416 Range Not Satisfiable
+        let (r416_head, _) = send_raw_bytes(
+            addr,
+            format!("GET /api/audio/{job_id}/destroyed HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=99999999-999999999\r\nConnection: close\r\n\r\n").as_bytes(),
+        )
+        .await;
+        assert!(
+            r416_head.starts_with("HTTP/1.1 416 Range Not Satisfiable"),
+            "r416_head={r416_head}"
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn test_stalled_upload_timeout_returns_408() {
+        let err = read_with_upload_timeout(std::future::pending::<()>(), Duration::from_millis(30))
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, StatusCode::REQUEST_TIMEOUT);
+
+        let ok = read_with_upload_timeout(async { 42u32 }, Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(ok, 42);
+    }
+
+    #[test]
+    fn test_fuzz_parsers_and_sanitizer_invariants() {
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next_u64 = || {
+            let mut x = seed;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            seed = x;
+            x
+        };
+
+        let host_alphabet: &[char] = &[
+            '1', '2', '7', '0', 'a', 'z', '.', ':', '[', ']', '/', '@', '\\', '?', '#', ' ', '\r',
+            '\n', '\0', '9', '-', '_', '%',
+        ];
+        let mut host_cases: Vec<String> = vec![
+            "".into(),
+            " ".into(),
+            "127.0.0.1".into(),
+            "127.0.0.1:4747".into(),
+            "127.0.0.1:0".into(),
+            "127.0.0.1:65535".into(),
+            "127.0.0.1:65536".into(),
+            "127.0.0.1:".into(),
+            "127.0.0.1:4747:80".into(),
+            "localhost".into(),
+            "LOCALHOST:4747".into(),
+            "[::1]".into(),
+            "[::1]:4747".into(),
+            "[::1]evil.com".into(),
+            "[::1]:abc".into(),
+            "[::1".into(),
+            "127.0.0.1@evil.com".into(),
+            "127.0.0.1/path".into(),
+            "127.0.0.1?q=1".into(),
+            "127.0.0.1#frag".into(),
+            "127.0.0.1\r\nX-Injected: 1".into(),
+            "127.0.0.1\0.evil.com".into(),
+        ];
+        for _ in 0..2000 {
+            let len = (next_u64() % 32) as usize;
+            let s: String = (0..len)
+                .map(|_| host_alphabet[(next_u64() as usize) % host_alphabet.len()])
+                .collect();
+            host_cases.push(s);
+        }
+        for case in &host_cases {
+            if let Some(parsed) = parse_host_authority(case) {
+                assert!(!parsed.is_empty(), "empty host accepted for {case:?}");
+                assert!(
+                    !parsed.chars().any(|c| {
+                        matches!(c, '/' | '@' | '\\' | '?' | '#')
+                            || c.is_whitespace()
+                            || c.is_control()
+                    }),
+                    "unsafe char in parsed host {parsed:?} from {case:?}"
+                );
+            }
+            if is_allowed_host(case, None) {
+                let parsed = parse_host_authority(case).expect("allowed host must parse");
+                assert!(
+                    matches!(
+                        parsed.to_ascii_lowercase().as_str(),
+                        "127.0.0.1" | "localhost" | "[::1]"
+                    ),
+                    "non-loopback host allowed: {case:?} -> {parsed:?}"
+                );
+            }
+        }
+
+        let range_alphabet: &[char] = &[
+            'b', 'y', 't', 'e', 's', '=', '0', '1', '9', '-', ',', ' ', '/', 'a', '\0',
+        ];
+        let mut range_cases: Vec<String> = vec![
+            "".into(),
+            "bytes=".into(),
+            "bytes=-".into(),
+            "bytes=-0".into(),
+            "bytes=-1".into(),
+            "bytes=0-".into(),
+            "bytes=0-0".into(),
+            "bytes=10-5".into(),
+            "bytes=99999999999999999999999999-".into(),
+            "bytes=-99999999999999999999999999".into(),
+            "bytes=0-1, 2-3".into(),
+            "items=0-10".into(),
+            "bytes=abc-def".into(),
+        ];
+        for _ in 0..400 {
+            let len = (next_u64() % 28) as usize;
+            let body: String = (0..len)
+                .map(|_| range_alphabet[(next_u64() as usize) % range_alphabet.len()])
+                .collect();
+            range_cases.push(format!("bytes={body}"));
+        }
+        for total in [0usize, 1, 2, 100, usize::MAX / 2] {
+            for case in &range_cases {
+                let parsed = parse_byte_range(case, total);
+                if total == 0 {
+                    assert!(parsed.is_none(), "range accepted for empty file: {case:?}");
+                } else if let Some((start, end)) = parsed {
+                    assert!(
+                        start <= end && end < total,
+                        "invalid range ({start}, {end}) for total={total} from {case:?}"
+                    );
+                }
+            }
+        }
+
+        let mut name_cases: Vec<String> = vec![
+            "".into(),
+            ".".into(),
+            "...".into(),
+            "   ".into(),
+            "../../etc/passwd".into(),
+            "..\\..\\windows\\system32\\cmd.exe".into(),
+            "C:\\Users\\test\\song.mp3".into(),
+            "CON".into(),
+            "file\0name.wav".into(),
+            "weird<>:\"/\\|?*.mp3".into(),
+            "héllo_🎵_world.flac".into(),
+            format!("{}.mp3", "a".repeat(500)),
+            format!(".{}.", ".".repeat(20)),
+            format!("{}.{}", "b".repeat(200), "x".repeat(40)),
+        ];
+        let name_alphabet: &[char] = &[
+            'a', 'Z', '0', '.', '-', '_', ' ', '/', '\\', ':', '\0', '\n', '<', '>', '*', '"', 'é',
+        ];
+        for _ in 0..1000 {
+            let len = (next_u64() % 140) as usize;
+            let s: String = (0..len)
+                .map(|_| name_alphabet[(next_u64() as usize) % name_alphabet.len()])
+                .collect();
+            name_cases.push(s);
+        }
+        for case in &name_cases {
+            let out = sanitize_filename(case);
+            assert!(!out.is_empty(), "empty sanitized filename for {case:?}");
+            assert!(
+                !out.contains('/') && !out.contains('\\'),
+                "separator leaked in {out:?} from {case:?}"
+            );
+            assert!(
+                !out.starts_with('.')
+                    && !out.starts_with(' ')
+                    && !out.ends_with('.')
+                    && !out.ends_with(' '),
+                "leading/trailing dot or space in {out:?} from {case:?}"
+            );
+            assert!(
+                out.len() <= 120,
+                "sanitized filename too long ({}): {out:?}",
+                out.len()
+            );
+            assert!(
+                out.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ' ')),
+                "disallowed char in {out:?} from {case:?}"
+            );
+        }
     }
 }

@@ -72,6 +72,7 @@
   let waveformDurationSec = 0;
   let waveformStartSec = 0;
   let waveformEndSec = 0;
+  let waveformLoadSeq = 0;
   let lastReceiptItem = null;
   let lastModalTrigger = null;
   let analyserNode = null;
@@ -449,9 +450,11 @@
   function updateLcdPresetInfo() {
     const p = presets.find((x) => x.id === selectedPresetId);
     const label = p ? p.label.toUpperCase() : selectedPresetId.toUpperCase();
+    const keepVideo = $("opt-keep-video").checked;
     const fmt = $("adv-format").value.toUpperCase();
     const br = $("adv-bitrate").value;
-    $("lcd-preset-info").textContent = `PRESET: ${label} · ${fmt === "MP3" ? `${br} MP3` : fmt}`;
+    const outLabel = keepVideo ? "MP4 (VIDEO)" : fmt === "MP3" ? `${br} MP3` : fmt;
+    $("lcd-preset-info").textContent = `PRESET: ${label} · ${outLabel}`;
   }
 
   function renderSignalBars() {
@@ -475,14 +478,23 @@
     const loopEnabled = $("opt-loop-enable").checked;
     const fmt = $("adv-format").value;
 
-    // Plain Bitrate Only disables Signal Bars & DSP torture controls
+    // Plain Bitrate Only disables Signal Bars, DSP torture controls, and operator interruption
     $("signal-bars").parentElement.classList.toggle("control-dimmed", bitrateOnly);
+    document.querySelectorAll("#signal-bars .sig-bar").forEach((bar) => {
+      bar.disabled = bitrateOnly;
+    });
     ["adv-g726", "adv-amr", "adv-overdrive", "adv-crush", "adv-gsm", "adv-no-hiss", "adv-no-hum"].forEach(
       (id) => {
         const el = $(id);
         if (el) el.disabled = bitrateOnly;
       }
     );
+    const intrRow = document.querySelector(".interruption-row");
+    if (intrRow) intrRow.classList.toggle("control-dimmed", bitrateOnly);
+    ["btn-pick-intr", "adv-intr-sec", "btn-clear-intr"].forEach((id) => {
+      const el = $(id);
+      if (el) el.disabled = bitrateOnly;
+    });
 
     // Keep Video Track outputs MP4 container
     $("adv-format").disabled = keepVideo;
@@ -495,15 +507,23 @@
     $("wf-end").disabled = loopEnabled;
   }
 
+  function clampNum(val, min, max, fallback) {
+    const n = Number(val);
+    if (!Number.isFinite(n)) return fallback;
+    return Math.min(max, Math.max(min, n));
+  }
+
   function gatherOptions(targetItem = null) {
     const chimeEnabled = $("opt-chime-enable").checked;
     const loopEnabled = $("opt-loop-enable").checked;
-    const reg = targetItem?.region || {
-      useRegion: $("opt-use-region").checked,
-      startSec: waveformStartSec,
-      endSec: waveformEndSec,
-      durationSec: waveformDurationSec,
-    };
+    const reg = targetItem
+      ? targetItem.region || { useRegion: false, startSec: 0, endSec: 0, durationSec: 0 }
+      : {
+          useRegion: $("opt-use-region").checked,
+          startSec: waveformStartSec,
+          endSec: waveformEndSec,
+          durationSec: waveformDurationSec,
+        };
     const useRegion = Boolean(reg.useRegion) && (reg.durationSec || 0) > 0;
     const regionStart = useRegion ? Number((reg.startSec || 0).toFixed(2)) : null;
     const regionLen =
@@ -516,14 +536,14 @@
       output_format: $("adv-format").value,
       trim_start_sec: regionStart,
       loop_seconds: loopEnabled
-        ? Number($("opt-loop-sec").value) || 30
+        ? clampNum($("opt-loop-sec").value, 2, 300, 30)
         : regionLen,
-      loops: loopEnabled ? Math.max(1, Number($("opt-loop-count").value) || 1) : 1,
-      chime_every: chimeEnabled ? Number($("opt-chime-sec").value) || 15 : null,
+      loops: loopEnabled ? Math.round(clampNum($("opt-loop-count").value, 1, 20, 4)) : 1,
+      chime_every: chimeEnabled ? clampNum($("opt-chime-sec").value, 3, 120, 15) : null,
       interruption_path: isTauri ? interruptionPath : null,
       interruption_every:
         interruptionPath || interruptionFile
-          ? Number($("adv-intr-sec").value) || 15
+          ? clampNum($("adv-intr-sec").value, 3, 120, 15)
           : null,
       signal_bars: signalBars,
       preserve_video: $("opt-keep-video").checked,
@@ -639,6 +659,7 @@
     renderQueue();
     const total = callerQueue.length;
     $("btn-preview").disabled = isProcessing || total === 0;
+    $("btn-clear-queue").disabled = isProcessing;
     updateDestroyButtonLabel();
 
     if (total === 0) {
@@ -754,6 +775,7 @@
       if (nextDone) {
         loadMonitorForCaller(nextDone);
       } else {
+        lastReceiptItem = null;
         $("monitor-section").classList.add("hidden");
       }
     }
@@ -766,7 +788,8 @@
     webStagePollInterval = setInterval(async () => {
       if (!isProcessing) return;
       try {
-        const r = await fetch("/api/stage");
+        const qs = activeWebJobId ? `?job_id=${encodeURIComponent(activeWebJobId)}` : "";
+        const r = await fetch(`/api/stage${qs}`);
         if (!r.ok) return;
         const p = await r.json();
         if (p && p.code) {
@@ -796,6 +819,7 @@
     playReceiverClick();
     resetChainStrip();
     $("btn-preview").disabled = true;
+    $("btn-clear-queue").disabled = true;
     updateDestroyButtonLabel();
     startHoldTimer();
     startWebStagePolling();
@@ -825,8 +849,9 @@
         "done"
       );
       ensureAnalyserGraph();
-      audioB.play().catch(() => {});
-      $("btn-play").textContent = "❚❚ PAUSE";
+      audioB.play().catch(() => {
+        showPlayError(previewItem);
+      });
     } catch (err) {
       setLcd("PREVIEW FAILED", String(err?.message || err), "standby");
     } finally {
@@ -836,6 +861,7 @@
       cancelRequested = false;
       renderQueue();
       $("btn-preview").disabled = callerQueue.length === 0;
+      $("btn-clear-queue").disabled = false;
       updateDestroyButtonLabel();
     }
   }
@@ -854,6 +880,7 @@
     playReceiverClick();
     resetChainStrip();
     $("btn-preview").disabled = true;
+    $("btn-clear-queue").disabled = true;
     updateDestroyButtonLabel();
     startHoldTimer();
     startWebStagePolling();
@@ -915,6 +942,7 @@
     cancelRequested = false;
     renderQueue();
     $("btn-preview").disabled = callerQueue.length === 0;
+    $("btn-clear-queue").disabled = false;
     updateDestroyButtonLabel();
 
     if (wasCancelled) {
@@ -1044,6 +1072,9 @@
   // Visual Waveform Trim / Loop Selector
   async function loadWaveformForCaller(item) {
     if (!item) return;
+    const seq = ++waveformLoadSeq;
+    waveformDurationSec = 0;
+    $("waveform-section").classList.add("hidden");
     try {
       let arrayBuf = null;
       if (item.file) {
@@ -1052,13 +1083,14 @@
         const resp = await fetch(pbxFileUrl(item.path, false));
         if (resp.ok) arrayBuf = await resp.arrayBuffer();
       }
-      if (!arrayBuf) return;
+      if (!arrayBuf || seq !== waveformLoadSeq || item.id !== activeCallerId) return;
 
       const Ctx = window.AudioContext || window.webkitAudioContext;
       if (!Ctx) return;
       const decodeCtx = new Ctx();
       const audioBuf = await decodeCtx.decodeAudioData(arrayBuf.slice(0));
       decodeCtx.close().catch(() => {});
+      if (seq !== waveformLoadSeq || item.id !== activeCallerId) return;
 
       waveformDurationSec = audioBuf.duration || 0;
       if (!item.region) {
@@ -1135,11 +1167,15 @@
     const r = item.result;
     const inKb = (r.in_stats.bitrate_bps / 1000).toFixed(1);
     const outKb = (r.out_stats.bitrate_bps / 1000).toFixed(1);
-    const pct =
+    const deltaPct =
       r.in_stats.size_bytes > 0
-        ? ((1 - r.out_stats.size_bytes / r.in_stats.size_bytes) * 100).toFixed(1)
-        : "0.0";
-    const dignity = Math.max(0, 100 - Number(pct)).toFixed(1);
+        ? (1 - r.out_stats.size_bytes / r.in_stats.size_bytes) * 100
+        : 0;
+    const sizeLine =
+      deltaPct >= 0
+        ? `BANDWIDTH OBLITERATED : ${deltaPct.toFixed(1)}%`
+        : `SIZE CHANGE           : +${Math.abs(deltaPct).toFixed(1)}% (larger)`;
+    const dignity = Math.min(100, Math.max(0, 100 - deltaPct)).toFixed(1);
     const bars = "█".repeat(r.signal_bars || 5) + "░".repeat(5 - (r.signal_bars || 5));
     return [
       "================================",
@@ -1153,7 +1189,7 @@
       `BITRATE : ${inKb}k -> ${outKb} kbps`,
       `HOPS    : ${(r.stage_codes || []).join(" -> ").toUpperCase()}`,
       "--------------------------------",
-      `BANDWIDTH OBLITERATED : ${pct}%`,
+      sizeLine,
       `DIGNITY REMAINING     : ${dignity}%`,
       "--------------------------------",
       "THANK YOU FOR HOLDING. CALLER #47",
@@ -1193,11 +1229,15 @@
 
     const inKb = (r.in_stats.bitrate_bps / 1000).toFixed(1);
     const outKb = (r.out_stats.bitrate_bps / 1000).toFixed(1);
-    const pct =
+    const deltaPct =
       r.in_stats.size_bytes > 0
-        ? ((1 - r.out_stats.size_bytes / r.in_stats.size_bytes) * 100).toFixed(1)
-        : "0.0";
-    const dignity = Math.max(0, 100 - Number(pct)).toFixed(1);
+        ? (1 - r.out_stats.size_bytes / r.in_stats.size_bytes) * 100
+        : 0;
+    const dignity = Math.min(100, Math.max(0, 100 - deltaPct)).toFixed(1);
+    const receiptHeadline =
+      deltaPct >= 0
+        ? `BANDWIDTH CRUSHED: ${deltaPct.toFixed(1)}%`
+        : `SIZE CHANGE: +${Math.abs(deltaPct).toFixed(1)}%`;
     const bars = "█".repeat(r.signal_bars || 5) + "░".repeat(5 - (r.signal_bars || 5));
 
     ctx.textAlign = "left";
@@ -1229,7 +1269,7 @@
 
     ctx.fillStyle = "#c9382b";
     ctx.font = "bold 18px Consolas, monospace";
-    ctx.fillText(`BANDWIDTH CRUSHED: ${pct}%`, w / 2, y + 36);
+    ctx.fillText(receiptHeadline, w / 2, y + 36);
     ctx.fillStyle = "#1e1d1a";
     ctx.font = "bold 13px Consolas, monospace";
     ctx.fillText(`ESTIMATED DIGNITY REMAINING: ${dignity}%`, w / 2, y + 60);
@@ -1322,17 +1362,21 @@
     const r = item.result;
     const inKb = (r.in_stats.bitrate_bps / 1000).toFixed(1);
     const outKb = (r.out_stats.bitrate_bps / 1000).toFixed(1);
-    const savedPct =
+    const deltaPct =
       r.in_stats.size_bytes > 0
-        ? ((1 - r.out_stats.size_bytes / r.in_stats.size_bytes) * 100).toFixed(1)
-        : "0.0";
+        ? (1 - r.out_stats.size_bytes / r.in_stats.size_bytes) * 100
+        : 0;
+    const sizeText =
+      deltaPct >= 0
+        ? `${deltaPct.toFixed(1)}% smaller`
+        : `+${Math.abs(deltaPct).toFixed(1)}% larger`;
 
     const grid = $("telemetry-grid");
     grid.textContent = "";
     const cards = [
       ["SIZE CRUSH", `${formatBytes(r.in_stats.size_bytes)} → ${formatBytes(r.out_stats.size_bytes)}`, false],
       ["BITRATE", `${inKb}k → ${outKb} kbps`, false],
-      ["DIGNITY REMOVED", `${savedPct}% smaller`, true],
+      ["DIGNITY REMOVED", sizeText, deltaPct >= 0],
       ["CODEC / HOPS", `${r.out_stats.codec_name.toUpperCase()} (${r.stages_run} stages)`, false],
     ];
     cards.forEach(([label, val, good]) => {
@@ -1389,7 +1433,28 @@
     }
   }
 
+  function showPlayError(item = lastReceiptItem) {
+    if (activeChannel === "b" && item?.result?.output_format === "amr") {
+      const wb = $("warnings-box");
+      wb.classList.remove("hidden");
+      wb.textContent = "Browser cannot natively play AMR audio — use Download / Save As.";
+    }
+  }
+
   function bindAudioEvents(el) {
+    el.addEventListener("loadedmetadata", () => {
+      if (el === audioA && monitorTrimOffsetSec > 0 && Number.isFinite(el.duration)) {
+        try {
+          el.currentTime = Math.min(monitorTrimOffsetSec, Math.max(0, el.duration - 0.1));
+        } catch {}
+      }
+    });
+    el.addEventListener("play", () => {
+      if (el === currentAudio()) $("btn-play").textContent = "❚❚ PAUSE";
+    });
+    el.addEventListener("pause", () => {
+      if (el === currentAudio()) $("btn-play").textContent = "▶ PLAY";
+    });
     el.addEventListener("timeupdate", () => {
       if (el !== currentAudio()) return;
       if (activeChannel === "a" && monitorWindowSec > 0) {
@@ -1453,6 +1518,16 @@
   function wireEvents() {
     $("mode-pill").textContent = isTauri ? "DESKTOP" : "WEB MODE";
     $("desktop-only-settings").classList.toggle("hidden", !isTauri);
+    $("desktop-ffmpeg-paths").classList.toggle("hidden", !isTauri);
+    $("web-ffmpeg-note").classList.toggle("hidden", isTauri);
+    $("btn-banner-settings").classList.toggle("hidden", !isTauri);
+    if (!isTauri) {
+      const host = (window.location.hostname || "").toLowerCase();
+      const isLoopback = ["127.0.0.1", "localhost", "[::1]", "::1"].includes(host);
+      if (!isLoopback) {
+        $("footer-note").textContent = "SELF-HOSTED PBX PROCESSING · EPHEMERAL SESSION";
+      }
+    }
 
     // Mute button
     $("btn-mute").addEventListener("click", () => {
@@ -1543,7 +1618,10 @@
     });
     $("adv-bitrate").addEventListener("change", updateLcdPresetInfo);
     $("opt-bitrate-only").addEventListener("change", syncControlStates);
-    $("opt-keep-video").addEventListener("change", syncControlStates);
+    $("opt-keep-video").addEventListener("change", () => {
+      updateLcdPresetInfo();
+      syncControlStates();
+    });
     $("opt-loop-enable").addEventListener("change", syncControlStates);
     $("opt-destroy-all").addEventListener("change", updateDestroyButtonLabel);
 
@@ -1626,6 +1704,7 @@
       if (isProcessing) return;
       callerQueue = [];
       activeCallerId = null;
+      lastReceiptItem = null;
       stopPlayback();
       $("monitor-section").classList.add("hidden");
       onQueueChanged();
@@ -1799,11 +1878,11 @@
       ensureAnalyserGraph();
       const el = currentAudio();
       if (el.paused) {
-        el.play().catch(() => {});
-        $("btn-play").textContent = "❚❚ PAUSE";
+        el.play().catch(() => {
+          showPlayError(lastReceiptItem);
+        });
       } else {
         el.pause();
-        $("btn-play").textContent = "▶ PLAY";
       }
     });
     $("seek-bar").addEventListener("input", (e) => {

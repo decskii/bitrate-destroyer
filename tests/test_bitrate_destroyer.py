@@ -305,6 +305,21 @@ class BitrateDestroyerTests(unittest.TestCase):
         self.assertNotEqual(out_mp3.read_bytes(), b"stale previous content")
         self.assertEqual(list(self.work.glob(".bitrate_destroyer_*")), [])
 
+    def test_pipeline_hardening_flags_present(self) -> None:
+        cmds, _ = bd.plan_pipeline_commands(
+            ffmpeg_bin="ffmpeg",
+            input_path=self.sample_wav,
+            output_path=self.work / "hardened.mp3",
+            work_dir=self.work,
+            preset=bd.PRESETS["nuclear"],
+            encoders={"pcm_alaw", "g726", "libgsm", "libopencore_amrnb", "libmp3lame"},
+        )
+        for cmd in cmds:
+            pairs = list(zip(cmd, cmd[1:]))
+            self.assertIn(("-protocol_whitelist", "file,pipe"), pairs)
+        final_pairs = list(zip(cmds[-1], cmds[-1][1:]))
+        self.assertIn(("-map_metadata", "-1"), final_pairs)
+
 
 if __name__ == "__main__":
     unittest.main()

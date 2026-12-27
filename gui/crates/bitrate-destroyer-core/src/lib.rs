@@ -17,8 +17,10 @@ use thiserror::Error;
 
 const PRESETS_JSON: &str = include_str!("../../../../presets.json");
 
+pub const DEFAULT_PROBE_TIMEOUT_SEC: u64 = 60;
 pub const DEFAULT_STAGE_TIMEOUT_SEC: u64 = 600;
 const MAX_STDERR_BYTES: usize = 64 * 1024;
+const MAX_STDOUT_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_LOOP_SECONDS: f64 = 3600.0;
 pub const MAX_LOOPS: u32 = 1000;
 pub const MAX_TOTAL_LOOP_DURATION_SEC: f64 = 7200.0;
@@ -349,10 +351,91 @@ pub fn find_binary(name: &str, explicit_path: Option<&str>) -> Result<PathBuf> {
     })
 }
 
+fn spawn_bounded_reader<R: Read + Send + 'static>(
+    mut reader: R,
+    cap: usize,
+) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut captured = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            match reader.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if captured.len() < cap {
+                        let remaining = cap - captured.len();
+                        captured.extend_from_slice(&chunk[..n.min(remaining)]);
+                    }
+                    // Continue draining to EOF even after cap so subprocess never blocks on a full pipe.
+                }
+            }
+        }
+        captured
+    })
+}
+
+fn run_command_with_timeout(
+    cmd: &mut Command,
+    timeout: Duration,
+    label: &str,
+) -> Result<std::process::Output> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stdout_handle = child
+        .stdout
+        .take()
+        .map(|s| spawn_bounded_reader(s, MAX_STDOUT_BYTES));
+    let stderr_handle = child
+        .stderr
+        .take()
+        .map(|s| spawn_bounded_reader(s, MAX_STDERR_BYTES));
+
+    let started = Instant::now();
+    let status = loop {
+        if let Some(st) = child.try_wait()? {
+            break st;
+        }
+        if started.elapsed() >= timeout {
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Some(h) = stdout_handle {
+                let _ = h.join();
+            }
+            if let Some(h) = stderr_handle {
+                let _ = h.join();
+            }
+            return Err(DestroyerError::Message(format!(
+                "{label} timed out after {}s.",
+                timeout.as_secs()
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    };
+
+    let stdout = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
 pub fn get_available_encoders(ffmpeg_bin: &Path) -> Result<HashSet<String>> {
-    let output = hidden_command(ffmpeg_bin.to_string_lossy().as_ref())
-        .args(["-hide_banner", "-encoders"])
-        .output()?;
+    let mut cmd = hidden_command(ffmpeg_bin.to_string_lossy().as_ref());
+    cmd.args(["-hide_banner", "-encoders"]);
+    let output = run_command_with_timeout(
+        &mut cmd,
+        Duration::from_secs(DEFAULT_PROBE_TIMEOUT_SEC),
+        "FFmpeg encoder query",
+    )?;
 
     if !output.status.success() {
         return Err(DestroyerError::Message(format!(
@@ -405,10 +488,13 @@ pub fn check_ffmpeg_health(
     }
 
     if let Ok(ffmpeg_bin) = ffmpeg_res {
-        if let Ok(out) = hidden_command(ffmpeg_bin.to_string_lossy().as_ref())
-            .arg("-version")
-            .output()
-        {
+        let mut ver_cmd = hidden_command(ffmpeg_bin.to_string_lossy().as_ref());
+        ver_cmd.arg("-version");
+        if let Ok(out) = run_command_with_timeout(
+            &mut ver_cmd,
+            Duration::from_secs(DEFAULT_PROBE_TIMEOUT_SEC),
+            "FFmpeg version check",
+        ) {
             if let Some(first_line) = String::from_utf8_lossy(&out.stdout).lines().next() {
                 health.ffmpeg_version = Some(first_line.trim().to_string());
             }
@@ -434,17 +520,23 @@ pub fn check_ffmpeg_health(
 }
 
 pub fn probe_audio(ffprobe_bin: &Path, path: &Path) -> Result<AudioStats> {
-    let output = hidden_command(ffprobe_bin.to_string_lossy().as_ref())
-        .args([
-            "-v",
-            "error",
-            "-show_entries",
-            "stream=codec_type,codec_name,sample_rate,channels,bit_rate,disposition:format=duration,size,bit_rate",
-            "-of",
-            "json",
-        ])
-        .arg(path)
-        .output()?;
+    let mut cmd = hidden_command(ffprobe_bin.to_string_lossy().as_ref());
+    cmd.args([
+        "-v",
+        "error",
+        "-protocol_whitelist",
+        "file,pipe",
+        "-show_entries",
+        "stream=codec_type,codec_name,sample_rate,channels,bit_rate,disposition:format=duration,size,bit_rate",
+        "-of",
+        "json",
+    ])
+    .arg(path);
+    let output = run_command_with_timeout(
+        &mut cmd,
+        Duration::from_secs(DEFAULT_PROBE_TIMEOUT_SEC),
+        "ffprobe",
+    )?;
 
     if !output.status.success() {
         return Err(DestroyerError::Message(format!(
@@ -802,6 +894,11 @@ pub fn plan_pipeline_stages(
     let ffmpeg = ffmpeg_bin.to_string_lossy().into_owned();
     let sr = preset.sample_rate.to_string();
     let keep_video = options.preserve_video && input_has_video;
+    if options.preserve_video && !input_has_video {
+        warnings.push(
+            "Keep Video requested, but input has no video track; exported audio only.".into(),
+        );
+    }
     let output_format = if keep_video {
         "mp3".to_string()
     } else {
@@ -862,11 +959,15 @@ pub fn plan_pipeline_stages(
                     "-hide_banner".into(),
                     "-loglevel".into(),
                     "error".into(),
+                    "-protocol_whitelist".into(),
+                    "file,pipe".into(),
                     "-i".into(),
                     input_path.to_string_lossy().into_owned(),
                     "-filter_complex".into(),
                     fg,
                     "-vn".into(),
+                    "-map_metadata".into(),
+                    "-1".into(),
                     "-c:a".into(),
                     "libopencore_amrnb".into(),
                     "-b:a".into(),
@@ -902,11 +1003,15 @@ pub fn plan_pipeline_stages(
                     "-hide_banner".into(),
                     "-loglevel".into(),
                     "error".into(),
+                    "-protocol_whitelist".into(),
+                    "file,pipe".into(),
                     "-i".into(),
                     input_path.to_string_lossy().into_owned(),
                     "-filter_complex".into(),
                     fg,
                     "-vn".into(),
+                    "-map_metadata".into(),
+                    "-1".into(),
                     "-c:a".into(),
                     wav_codec.into(),
                     "-ar".into(),
@@ -929,11 +1034,15 @@ pub fn plan_pipeline_stages(
                 "-hide_banner".into(),
                 "-loglevel".into(),
                 "error".into(),
+                "-protocol_whitelist".into(),
+                "file,pipe".into(),
                 "-i".into(),
                 input_path.to_string_lossy().into_owned(),
                 "-filter_complex".into(),
                 fg,
                 "-vn".into(),
+                "-map_metadata".into(),
+                "-1".into(),
                 "-c:a".into(),
                 mp3_enc.into(),
                 "-b:a".into(),
@@ -988,10 +1097,14 @@ pub fn plan_pipeline_stages(
             "-hide_banner".into(),
             "-loglevel".into(),
             "error".into(),
+            "-protocol_whitelist".into(),
+            "file,pipe".into(),
             "-i".into(),
             input_path.to_string_lossy().into_owned(),
         ];
         if let Some(ref intr) = interruption_file {
+            s1_args.push("-protocol_whitelist".into());
+            s1_args.push("file,pipe".into());
             s1_args.push("-i".into());
             s1_args.push(intr.to_string_lossy().into_owned());
         }
@@ -1053,6 +1166,8 @@ pub fn plan_pipeline_stages(
                         "-hide_banner".into(),
                         "-loglevel".into(),
                         "error".into(),
+                        "-protocol_whitelist".into(),
+                        "file,pipe".into(),
                         "-i".into(),
                         current_file.to_string_lossy().into_owned(),
                         "-c:a".into(),
@@ -1077,6 +1192,8 @@ pub fn plan_pipeline_stages(
         }
 
         let mut current_input_args = vec![
+            "-protocol_whitelist".to_string(),
+            "file,pipe".to_string(),
             "-i".to_string(),
             current_file.to_string_lossy().into_owned(),
         ];
@@ -1108,6 +1225,8 @@ pub fn plan_pipeline_stages(
                 });
                 current_file = stage3_file;
                 current_input_args = vec![
+                    "-protocol_whitelist".into(),
+                    "file,pipe".into(),
                     "-f".into(),
                     "gsm".into(),
                     "-i".into(),
@@ -1149,7 +1268,12 @@ pub fn plan_pipeline_stages(
                 args: cmd,
             });
             current_file = stage4_file;
-            current_input_args = vec!["-i".into(), current_file.to_string_lossy().into_owned()];
+            current_input_args = vec![
+                "-protocol_whitelist".into(),
+                "file,pipe".into(),
+                "-i".into(),
+                current_file.to_string_lossy().into_owned(),
+            ];
         }
 
         if output_format == "amr" {
@@ -1173,6 +1297,8 @@ pub fn plan_pipeline_stages(
             cmd.extend(current_input_args);
             cmd.extend([
                 "-vn".into(),
+                "-map_metadata".into(),
+                "-1".into(),
                 "-c:a".into(),
                 "libopencore_amrnb".into(),
                 "-b:a".into(),
@@ -1210,6 +1336,8 @@ pub fn plan_pipeline_stages(
             cmd.extend(current_input_args);
             cmd.extend([
                 "-vn".into(),
+                "-map_metadata".into(),
+                "-1".into(),
                 "-c:a".into(),
                 wav_codec.into(),
                 "-ar".into(),
@@ -1235,6 +1363,8 @@ pub fn plan_pipeline_stages(
             cmd.extend(current_input_args);
             cmd.extend([
                 "-vn".into(),
+                "-map_metadata".into(),
+                "-1".into(),
                 "-c:a".into(),
                 mp3_enc.into(),
                 "-b:a".into(),
@@ -1274,14 +1404,20 @@ pub fn plan_pipeline_stages(
             remux_args.push(format!("{start:.3}"));
         }
         remux_args.extend([
+            "-protocol_whitelist".into(),
+            "file,pipe".into(),
             "-i".into(),
             input_path.to_string_lossy().into_owned(),
+            "-protocol_whitelist".into(),
+            "file,pipe".into(),
             "-i".into(),
             audio_target.to_string_lossy().into_owned(),
             "-map".into(),
             "0:v:0".into(),
             "-map".into(),
             "1:a:0".into(),
+            "-map_metadata".into(),
+            "-1".into(),
             "-c:v".into(),
             "copy".into(),
             "-c:a".into(),
@@ -1579,6 +1715,25 @@ mod tests {
         assert!(kept_video);
         assert_eq!(stages.len(), 6);
         assert_eq!(stages.last().unwrap().code, "remux");
+        for stage in &stages {
+            assert!(
+                stage
+                    .args
+                    .windows(2)
+                    .any(|w| w[0] == "-protocol_whitelist" && w[1] == "file,pipe"),
+                "stage {} missing -protocol_whitelist file,pipe",
+                stage.code
+            );
+        }
+        for code in ["encode", "remux"] {
+            let st = stages.iter().find(|s| s.code == code).unwrap();
+            assert!(
+                st.args
+                    .windows(2)
+                    .any(|w| w[0] == "-map_metadata" && w[1] == "-1"),
+                "stage {code} missing -map_metadata -1"
+            );
+        }
     }
 
     #[test]

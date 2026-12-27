@@ -9,20 +9,41 @@ async fn main() {
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--help" | "-h" => {
+                println!(
+                    "Usage: bitrate-destroyer-web [--port PORT] [--allowed-host HOST] [--no-open]"
+                );
+                return;
+            }
             "--port" | "-p" => {
-                if let Some(val) = args.next() {
-                    if let Ok(p) = val.parse::<u16>() {
-                        port = p;
+                let Some(val) = args.next() else {
+                    eprintln!("error: missing value for {arg}");
+                    std::process::exit(2);
+                };
+                match val.parse::<u16>() {
+                    Ok(p) => port = p,
+                    Err(_) => {
+                        eprintln!("error: invalid port '{val}' (expected 0..=65535)");
+                        std::process::exit(2);
                     }
                 }
             }
             "--allowed-host" => {
-                if let Some(val) = args.next() {
-                    allowed_host = Some(val);
+                let Some(val) = args.next() else {
+                    eprintln!("error: missing value for --allowed-host");
+                    std::process::exit(2);
+                };
+                if val.trim().is_empty() {
+                    eprintln!("error: --allowed-host cannot be empty");
+                    std::process::exit(2);
                 }
+                allowed_host = Some(val);
             }
             "--no-open" => open_browser = false,
-            _ => {}
+            other => {
+                eprintln!("error: unknown argument '{other}'. Use --help for usage.");
+                std::process::exit(2);
+            }
         }
     }
 

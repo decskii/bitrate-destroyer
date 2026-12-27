@@ -3,6 +3,7 @@ name = "bitrate-destroyer-web"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 description = "Local browser web GUI server for bitrate-destroyer."
 
 [dependencies]

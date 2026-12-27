@@ -127,13 +127,19 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Install prebuilt cargo-audit
+      - name: Install prebuilt security tools
         uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
         with:
-          tool: cargo-audit
+          tool: cargo-audit,cargo-deny,ruff
 
       - name: Run RustSec cargo-audit
         run: cargo audit --file gui/Cargo.lock
+
+      - name: Run cargo-deny (advisories, bans, sources)
+        run: cargo deny --manifest-path gui/Cargo.toml check advisories bans sources
+
+      - name: Run Python SAST (ruff security rules)
+        run: ruff check --select S --ignore S404,S603 bitrate_destroyer.py
 
       - name: Verify GitHub Actions are SHA-pinned
         run: |

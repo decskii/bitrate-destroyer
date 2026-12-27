@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>HOLD-LINE 2006 — Bitrate Destroyer PBX</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%232b2f33'/%3E%3Ctext x='16' y='22' font-family='monospace' font-size='15' font-weight='bold' text-anchor='middle' fill='%23f0c954'%3E47%3C/text%3E%3C/svg%3E" />
   <link rel="stylesheet" href="style.css" />
 </head>
 <body>
@@ -159,7 +160,7 @@
         </div>
 
         <div id="preset-grid" class="preset-grid">
-          <!-- Populated dynamically as a 3x3 telephone keypad -->
+          <!-- Populated dynamically as a 2x2 telephone keypad -->
         </div>
 
         <!-- Cellular Signal Strength ("Tunnel Mode") -->
@@ -340,7 +341,7 @@
     <!-- Footer ventilation slits -->
     <footer class="pbx-footer">
       <div class="vents" aria-hidden="true"><span></span><span></span><span></span><span></span><span></span></div>
-      <div class="footer-note">LOCAL DEVICE PROCESSING · ZERO CLOUD UPLOADS</div>
+      <div id="footer-note" class="footer-note">LOCAL DEVICE PROCESSING · ZERO CLOUD UPLOADS</div>
     </footer>
   </div>
 
@@ -388,14 +389,17 @@
         </div>
 
         <div class="settings-group">
-          <div class="setting-field">
-            <label for="set-ffmpeg">Custom FFmpeg Path (optional)</label>
-            <input type="text" id="set-ffmpeg" placeholder="Leave blank to use ffmpeg on PATH" />
+          <div id="desktop-ffmpeg-paths">
+            <div class="setting-field">
+              <label for="set-ffmpeg">Custom FFmpeg Path (optional)</label>
+              <input type="text" id="set-ffmpeg" placeholder="Leave blank to use ffmpeg on PATH" />
+            </div>
+            <div class="setting-field">
+              <label for="set-ffprobe">Custom FFprobe Path (optional)</label>
+              <input type="text" id="set-ffprobe" placeholder="Leave blank to use ffprobe on PATH" />
+            </div>
           </div>
-          <div class="setting-field">
-            <label for="set-ffprobe">Custom FFprobe Path (optional)</label>
-            <input type="text" id="set-ffprobe" placeholder="Leave blank to use ffprobe on PATH" />
-          </div>
+          <p id="web-ffmpeg-note" class="muted hidden">Web mode uses FFmpeg &amp; FFprobe from the server's PATH.</p>
           <div class="settings-health-row">
             <button id="btn-recheck-ffmpeg" class="hw-btn small" type="button">Re-Check FFmpeg</button>
             <span id="settings-ffmpeg-msg" class="muted"></span>
