@@ -43,6 +43,8 @@ const MAX_CONCURRENT_JOBS: usize = 4;
 const MAX_UPLOAD_BYTES: usize = 100 * 1024 * 1024; // 100 MB per media upload
 const MAX_INTERRUPTION_BYTES: usize = 15 * 1024 * 1024; // 15 MB per interruption clip
 const MAX_BODY_LIMIT: usize = MAX_UPLOAD_BYTES + MAX_INTERRUPTION_BYTES + 2 * 1024 * 1024;
+const MAX_CANCEL_BODY_BYTES: usize = 1024;
+const MAX_OPTIONS_BYTES: usize = 16 * 1024;
 const UPLOAD_CHUNK_TIMEOUT_SECS: u64 = 30;
 
 const WEB_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; media-src 'self' blob:; img-src 'self' data: blob:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
@@ -71,6 +73,7 @@ struct StageQuery {
 }
 
 #[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 struct CancelRequest {
     job_id: Option<String>,
 }
@@ -406,6 +409,13 @@ async fn stage_handler(
 }
 
 async fn cancel_handler(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
+    if body.len() > MAX_CANCEL_BODY_BYTES {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(serde_json::json!({ "error": "Cancel payload too large." })),
+        )
+            .into_response();
+    }
     let req = if body.iter().all(|b| b.is_ascii_whitespace()) {
         CancelRequest::default()
     } else {
@@ -719,19 +729,29 @@ async fn handle_process(
                 }
             };
             match text_res {
-                Ok(text) => match serde_json::from_str::<DestroyOptions>(&text) {
-                    Ok(parsed) => options = parsed,
-                    Err(e) => {
+                Ok(text) => {
+                    if text.len() > MAX_OPTIONS_BYTES {
                         let _ = std::fs::remove_dir_all(&job_dir);
                         return (
-                            StatusCode::BAD_REQUEST,
-                            Json(
-                                serde_json::json!({ "error": format!("Invalid options JSON: {e}") }),
-                            ),
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            Json(serde_json::json!({ "error": "Options JSON exceeds maximum allowed size." })),
                         )
                             .into_response();
                     }
-                },
+                    match serde_json::from_str::<DestroyOptions>(&text) {
+                        Ok(parsed) => options = parsed,
+                        Err(e) => {
+                            let _ = std::fs::remove_dir_all(&job_dir);
+                            return (
+                                StatusCode::BAD_REQUEST,
+                                Json(
+                                    serde_json::json!({ "error": format!("Invalid options JSON: {e}") }),
+                                ),
+                            )
+                                .into_response();
+                        }
+                    }
+                }
                 Err(e) => {
                     let _ = std::fs::remove_dir_all(&job_dir);
                     return (
@@ -1094,7 +1114,10 @@ pub fn build_router(allowed_host: Option<String>) -> std::io::Result<Router> {
         .route("/api/presets", get(presets_handler))
         .route("/api/health", get(health_handler))
         .route("/api/stage", get(stage_handler))
-        .route("/api/cancel", post(cancel_handler))
+        .route(
+            "/api/cancel",
+            post(cancel_handler).layer(DefaultBodyLimit::max(MAX_CANCEL_BODY_BYTES)),
+        )
         .route("/api/destroy", post(destroy_handler))
         .route("/api/preview", post(preview_handler))
         .route("/api/audio/{job_id}/{kind}", get(audio_handler))
@@ -1371,6 +1394,36 @@ mod tests {
         )
         .await;
         assert!(resp.starts_with("HTTP/1.1 400 Bad Request"), "resp={resp}");
+
+        // Unknown field on /api/cancel -> 400 (deny_unknown_fields)
+        let unknown_body = r#"{"job_id":"a","extra":1}"#;
+        let resp = send_raw_request(
+            addr,
+            &format!(
+                "POST /api/cancel HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{unknown_body}",
+                unknown_body.len()
+            ),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 400 Bad Request"), "resp={resp}");
+
+        // Oversized /api/cancel body -> 413 Payload Too Large
+        let big_body = format!(
+            "{{\"job_id\":\"{}\"}}",
+            "a".repeat(MAX_CANCEL_BODY_BYTES + 64)
+        );
+        let resp = send_raw_request(
+            addr,
+            &format!(
+                "POST /api/cancel HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{big_body}",
+                big_body.len()
+            ),
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 413 Payload Too Large"),
+            "resp={resp}"
+        );
 
         // Empty job_id -> 200 {"cancelled": false}
         let resp = send_raw_request(
