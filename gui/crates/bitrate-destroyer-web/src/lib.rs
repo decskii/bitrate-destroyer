@@ -45,6 +45,8 @@ const MAX_INTERRUPTION_BYTES: usize = 15 * 1024 * 1024; // 15 MB per interruptio
 const MAX_BODY_LIMIT: usize = MAX_UPLOAD_BYTES + MAX_INTERRUPTION_BYTES + 2 * 1024 * 1024;
 const MAX_CANCEL_BODY_BYTES: usize = 1024;
 const MAX_OPTIONS_BYTES: usize = 16 * 1024;
+const MAX_CLIENT_JOB_ID_BYTES: usize = 128;
+const MAX_MULTIPART_FIELDS: usize = 16;
 const UPLOAD_CHUNK_TIMEOUT_SECS: u64 = 30;
 
 const WEB_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; media-src 'self' blob:; img-src 'self' data: blob:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
@@ -333,14 +335,45 @@ fn sanitize_filename(name: &str) -> String {
     };
     let stem_clean = stem.trim_end_matches(['.', ' ']);
     let stem_capped: String = stem_clean.chars().take(100).collect();
-    let stem_final = if stem_capped.is_empty() {
+    let stem_raw = if stem_capped.is_empty() {
         "caller_audio"
     } else {
         stem_capped.as_str()
     };
+    let stem_upper = stem_raw.to_ascii_uppercase();
+    let is_windows_reserved = matches!(
+        stem_upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    );
+    let stem_final = if is_windows_reserved {
+        format!("file_{stem_raw}")
+    } else {
+        stem_raw.to_string()
+    };
     match ext {
         Some(e) => format!("{stem_final}.{e}"),
-        None => stem_final.to_string(),
+        None => stem_final,
     }
 }
 
@@ -500,6 +533,35 @@ where
     })
 }
 
+async fn read_field_text_bounded(
+    field: &mut axum::extract::multipart::Field<'_>,
+    max_bytes: usize,
+    chunk_timeout: Duration,
+) -> std::result::Result<String, (StatusCode, String)> {
+    let mut buf = Vec::new();
+    loop {
+        let next = read_with_upload_timeout(field.chunk(), chunk_timeout).await?;
+        let Some(chunk) =
+            next.map_err(|e| (StatusCode::BAD_REQUEST, format!("Upload error: {e}")))?
+        else {
+            break;
+        };
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err((
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "Multipart text field exceeds maximum allowed size.".to_string(),
+            ));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    String::from_utf8(buf).map_err(|_| {
+        (
+            StatusCode::BAD_REQUEST,
+            "Multipart text field is not valid UTF-8.".to_string(),
+        )
+    })
+}
+
 async fn stream_field_to_file_with_timeout(
     field: &mut axum::extract::multipart::Field<'_>,
     dest: &Path,
@@ -621,6 +683,7 @@ async fn handle_process(
     let mut options = DestroyOptions::default();
 
     let chunk_timeout = Duration::from_secs(UPLOAD_CHUNK_TIMEOUT_SECS);
+    let mut field_count: usize = 0;
     loop {
         let next_res = match tokio::time::timeout(chunk_timeout, multipart.next_field()).await {
             Ok(r) => r,
@@ -653,6 +716,15 @@ async fn handle_process(
                     .into_response();
             }
         };
+        field_count += 1;
+        if field_count > MAX_MULTIPART_FIELDS {
+            let _ = std::fs::remove_dir_all(&job_dir);
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "Too many multipart fields." })),
+            )
+                .into_response();
+        }
         let mut field = next;
         let name = field.name().unwrap_or("").to_string();
         if name == "file" {
@@ -702,67 +774,43 @@ async fn handle_process(
                 }
             }
         } else if name == "client_job_id" {
-            match tokio::time::timeout(chunk_timeout, field.text()).await {
-                Ok(Ok(text)) => {
+            match read_field_text_bounded(&mut field, MAX_CLIENT_JOB_ID_BYTES, chunk_timeout).await
+            {
+                Ok(text) => {
                     cancel_key = sanitize_client_job_id(&text);
                 }
-                Ok(Err(_)) => {}
-                Err(_) => {
+                Err((code, msg)) => {
                     let _ = std::fs::remove_dir_all(&job_dir);
-                    return (
-                        StatusCode::REQUEST_TIMEOUT,
-                        Json(serde_json::json!({ "error": "Upload timed out waiting for data." })),
-                    )
-                        .into_response();
+                    return (code, Json(serde_json::json!({ "error": msg }))).into_response();
                 }
             }
         } else if name == "options" {
-            let text_res = match tokio::time::timeout(chunk_timeout, field.text()).await {
-                Ok(r) => r,
-                Err(_) => {
-                    let _ = std::fs::remove_dir_all(&job_dir);
-                    return (
-                        StatusCode::REQUEST_TIMEOUT,
-                        Json(serde_json::json!({ "error": "Upload timed out waiting for data." })),
-                    )
-                        .into_response();
-                }
-            };
-            match text_res {
-                Ok(text) => {
-                    if text.len() > MAX_OPTIONS_BYTES {
+            let text =
+                match read_field_text_bounded(&mut field, MAX_OPTIONS_BYTES, chunk_timeout).await {
+                    Ok(t) => t,
+                    Err((code, msg)) => {
                         let _ = std::fs::remove_dir_all(&job_dir);
-                        return (
-                            StatusCode::PAYLOAD_TOO_LARGE,
-                            Json(serde_json::json!({ "error": "Options JSON exceeds maximum allowed size." })),
-                        )
-                            .into_response();
+                        return (code, Json(serde_json::json!({ "error": msg }))).into_response();
                     }
-                    match serde_json::from_str::<DestroyOptions>(&text) {
-                        Ok(parsed) => options = parsed,
-                        Err(e) => {
-                            let _ = std::fs::remove_dir_all(&job_dir);
-                            return (
-                                StatusCode::BAD_REQUEST,
-                                Json(
-                                    serde_json::json!({ "error": format!("Invalid options JSON: {e}") }),
-                                ),
-                            )
-                                .into_response();
-                        }
-                    }
-                }
+                };
+            match serde_json::from_str::<DestroyOptions>(&text) {
+                Ok(parsed) => options = parsed,
                 Err(e) => {
                     let _ = std::fs::remove_dir_all(&job_dir);
                     return (
                         StatusCode::BAD_REQUEST,
-                        Json(
-                            serde_json::json!({ "error": format!("Failed reading options: {e}") }),
-                        ),
+                        Json(serde_json::json!({ "error": format!("Invalid options JSON: {e}") })),
                     )
                         .into_response();
                 }
             }
+        } else {
+            let _ = std::fs::remove_dir_all(&job_dir);
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "Unexpected multipart field." })),
+            )
+                .into_response();
         }
     }
 
@@ -1083,7 +1131,10 @@ async fn download_handler(
     match tokio::fs::read(&path).await {
         Ok(bytes) => {
             let mut headers = HeaderMap::new();
-            headers.insert(header::CONTENT_TYPE, guess_mime(&path).parse().unwrap());
+            headers.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static(guess_mime(&path)),
+            );
             let disp = format!("attachment; filename=\"{name}\"");
             if let Ok(val) = disp.parse() {
                 headers.insert(header::CONTENT_DISPOSITION, val);
@@ -1565,6 +1616,34 @@ mod tests {
             "r416_head={r416_head}"
         );
 
+        // Unknown multipart field -> 400 Bad Request
+        let bad_mp = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"bogus\"\r\n\r\nhello\r\n--{boundary}--\r\n"
+        );
+        let bad_mp_req = format!(
+            "POST /api/preview HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: multipart/form-data; boundary={boundary}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{bad_mp}",
+            bad_mp.len()
+        );
+        let (bad_mp_head, _) = send_raw_bytes(addr, bad_mp_req.as_bytes()).await;
+        assert!(
+            bad_mp_head.starts_with("HTTP/1.1 400 Bad Request"),
+            "bad_mp_head={bad_mp_head}"
+        );
+
+        // Unknown JSON field in options -> 400 Bad Request (deny_unknown_fields)
+        let bad_opt = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"options\"\r\n\r\n{{\"preset\":\"dvla-dwp\",\"unknown_key\":true}}\r\n--{boundary}--\r\n"
+        );
+        let bad_opt_req = format!(
+            "POST /api/preview HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: multipart/form-data; boundary={boundary}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{bad_opt}",
+            bad_opt.len()
+        );
+        let (bad_opt_head, _) = send_raw_bytes(addr, bad_opt_req.as_bytes()).await;
+        assert!(
+            bad_opt_head.starts_with("HTTP/1.1 400 Bad Request"),
+            "bad_opt_head={bad_opt_head}"
+        );
+
         server.abort();
     }
 
@@ -1700,6 +1779,9 @@ mod tests {
             "..\\..\\windows\\system32\\cmd.exe".into(),
             "C:\\Users\\test\\song.mp3".into(),
             "CON".into(),
+            "NUL.wav".into(),
+            "com1.mp3".into(),
+            "LPT9".into(),
             "file\0name.wav".into(),
             "weird<>:\"/\\|?*.mp3".into(),
             "héllo_🎵_world.flac".into(),
@@ -1740,6 +1822,35 @@ mod tests {
                 out.chars()
                     .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ' ')),
                 "disallowed char in {out:?} from {case:?}"
+            );
+            let out_stem = out.split('.').next().unwrap_or("").to_ascii_uppercase();
+            assert!(
+                !matches!(
+                    out_stem.as_str(),
+                    "CON"
+                        | "PRN"
+                        | "AUX"
+                        | "NUL"
+                        | "COM1"
+                        | "COM2"
+                        | "COM3"
+                        | "COM4"
+                        | "COM5"
+                        | "COM6"
+                        | "COM7"
+                        | "COM8"
+                        | "COM9"
+                        | "LPT1"
+                        | "LPT2"
+                        | "LPT3"
+                        | "LPT4"
+                        | "LPT5"
+                        | "LPT6"
+                        | "LPT7"
+                        | "LPT8"
+                        | "LPT9"
+                ),
+                "Windows reserved device stem leaked: {out:?} from {case:?}"
             );
         }
     }

@@ -110,7 +110,7 @@ pub fn get_preset(id: &str) -> Result<DegradationPreset> {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct DestroyOptions {
     pub preset: String,
     pub bitrate: Option<String>,

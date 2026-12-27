@@ -405,6 +405,14 @@ async fn save_as_copy(
 
 #[tauri::command]
 async fn save_receipt_png(png_bytes: Vec<u8>) -> Result<Option<String>, String> {
+    const MAX_RECEIPT_PNG_BYTES: usize = 10 * 1024 * 1024;
+    const PNG_MAGIC: &[u8] = b"\x89PNG\r\n\x1a\n";
+    if png_bytes.len() > MAX_RECEIPT_PNG_BYTES {
+        return Err("Receipt PNG exceeds maximum allowed size (10 MB).".into());
+    }
+    if !png_bytes.starts_with(PNG_MAGIC) {
+        return Err("Invalid receipt PNG payload.".into());
+    }
     tokio::task::spawn_blocking(move || {
         let dest = rfd::FileDialog::new()
             .set_title("Save Destruction Receipt PNG")
